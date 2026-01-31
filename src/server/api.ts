@@ -1,6 +1,6 @@
 import type { ServerResponse } from "node:http";
 import { listProjects } from "../parser/project-discovery.js";
-import { syncProject, getProjectAnalyses, getCachedAnalysis } from "../cache/cache-manager.js";
+import { syncProject, getProjectAnalyses, getCachedAnalysis, getPlans } from "../cache/cache-manager.js";
 import { aggregateProject } from "../analysis/project-aggregator.js";
 import { getDb } from "../cache/db.js";
 import { analyzeSessionPatterns } from "../analysis/session-pattern-analyzer.js";
@@ -174,6 +174,47 @@ export async function handleApiRequest(
         return;
       }
       json(res, analysis);
+      return;
+    }
+
+    // GET /api/plans
+    if (pathname === "/api/plans") {
+      const plans = await getPlans();
+      json(res, { plans });
+      return;
+    }
+
+    // GET /api/plan/:filename
+    const planMatch = pathname.match(/^\/api\/plan\/(.+)$/);
+    if (planMatch) {
+      const filename = decodeURIComponent(planMatch[1]);
+
+      // Path traversal protection
+      if (filename.includes("/") || filename.includes("..")) {
+        json(res, { error: "Invalid filename" }, 400);
+        return;
+      }
+
+      const { readFile } = await import("node:fs/promises");
+      const { join } = await import("node:path");
+      const { homedir } = await import("node:os");
+      const plansDir = join(homedir(), ".claude", "plans");
+      const filePath = join(plansDir, filename);
+
+      try {
+        const content = await readFile(filePath, "utf-8");
+        const plans = await getPlans();
+        const meta = plans.find((p) => p.filename === filename);
+        json(res, {
+          filename,
+          title: meta?.title ?? null,
+          summary: meta?.summary ?? null,
+          content,
+          mtime: meta?.mtimeMs ?? null,
+        });
+      } catch {
+        json(res, { error: "Plan not found" }, 404);
+      }
       return;
     }
 

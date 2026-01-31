@@ -1,4 +1,6 @@
-import { stat } from "node:fs/promises";
+import { stat, readdir, readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { homedir } from "node:os";
 import type { Database } from "sql.js";
 import { getDb, saveDb } from "./db.js";
 import {
@@ -619,6 +621,159 @@ export async function getCacheStats(): Promise<{
   };
 }
 
+// ─── Plans sync ──────────────────────────────────────────────────────
+
+export interface PlanEntry {
+  filename: string;
+  title: string | null;
+  summary: string | null;
+  mtimeMs: number;
+  sizeBytes: number;
+  syncedAt: string;
+}
+
+/**
+ * Call Anthropic API (haiku) to generate a 1-line summary of a plan document.
+ * Returns null if API key is not set or request fails.
+ */
+async function summarizeWithHaiku(content: string): Promise<string | null> {
+  const apiKey = process.env.ANTHROPIC_API_KEY;
+  if (!apiKey) return null;
+
+  try {
+    const resp = await fetch("https://api.anthropic.com/v1/messages", {
+      method: "POST",
+      headers: {
+        "x-api-key": apiKey,
+        "anthropic-version": "2023-06-01",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        model: "claude-haiku-4-20250414",
+        max_tokens: 100,
+        messages: [
+          {
+            role: "user",
+            content: `다음 계획 문서를 한국어 1줄(50자 이내)로 요약해줘. 요약만 출력해:\n\n${content.slice(0, 4000)}`,
+          },
+        ],
+      }),
+    });
+
+    if (!resp.ok) return null;
+
+    const data = await resp.json() as { content: Array<{ type: string; text: string }> };
+    const textBlock = data.content?.find((b) => b.type === "text");
+    return textBlock?.text?.trim() ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Extract title from first `# ` heading in markdown content.
+ */
+function extractTitle(content: string): string | null {
+  const match = content.match(/^#\s+(.+)$/m);
+  return match?.[1]?.trim() ?? null;
+}
+
+/**
+ * Synchronize plan files from ~/.claude/plans/ into the cache.
+ * Only re-summarizes files whose mtime/size have changed.
+ */
+export async function syncPlans(
+  options?: { onProgress?: (msg: string) => void }
+): Promise<{ total: number; updated: number; removed: number }> {
+  const db = await getDb();
+  const plansDir = join(homedir(), ".claude", "plans");
+  const result = { total: 0, updated: 0, removed: 0 };
+
+  // Scan directory
+  let files: string[];
+  try {
+    const entries = await readdir(plansDir);
+    files = entries.filter((f) => f.endsWith(".md"));
+  } catch {
+    // Directory doesn't exist
+    return result;
+  }
+
+  result.total = files.length;
+  const diskFilenames = new Set(files);
+
+  // Remove plans that no longer exist on disk
+  const cachedRows = db.exec("SELECT filename FROM plans");
+  if (cachedRows[0]) {
+    for (const row of cachedRows[0].values) {
+      const cachedFilename = row[0] as string;
+      if (!diskFilenames.has(cachedFilename)) {
+        db.run("DELETE FROM plans WHERE filename = ?", [cachedFilename]);
+        result.removed++;
+      }
+    }
+  }
+
+  // Process each file
+  for (const filename of files) {
+    const filePath = join(plansDir, filename);
+    try {
+      const fileStat = await stat(filePath);
+      const mtimeMs = Math.round(fileStat.mtimeMs);
+      const sizeBytes = fileStat.size;
+
+      // Check if cached entry is fresh
+      const existing = db.exec(
+        "SELECT mtime_ms, size_bytes FROM plans WHERE filename = ?",
+        [filename]
+      );
+      if (existing[0] && existing[0].values.length > 0) {
+        const [cachedMtime, cachedSize] = existing[0].values[0] as [number, number];
+        if (cachedMtime === mtimeMs && cachedSize === sizeBytes) {
+          continue; // Fresh, skip
+        }
+      }
+
+      // Read and process
+      options?.onProgress?.(`Syncing plan: ${filename}`);
+      const content = await readFile(filePath, "utf-8");
+      const title = extractTitle(content);
+      const summary = await summarizeWithHaiku(content);
+
+      db.run(
+        `INSERT OR REPLACE INTO plans (filename, title, summary, mtime_ms, size_bytes, synced_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [filename, title, summary, mtimeMs, sizeBytes, new Date().toISOString()]
+      );
+      result.updated++;
+    } catch {
+      // Skip files that can't be read
+    }
+  }
+
+  await saveDb();
+  return result;
+}
+
+/**
+ * Get all cached plan entries.
+ */
+export async function getPlans(): Promise<PlanEntry[]> {
+  const db = await getDb();
+  const rows = db.exec(
+    "SELECT filename, title, summary, mtime_ms, size_bytes, synced_at FROM plans ORDER BY mtime_ms DESC"
+  );
+  if (!rows[0]) return [];
+  return rows[0].values.map((row) => ({
+    filename: row[0] as string,
+    title: row[1] as string | null,
+    summary: row[2] as string | null,
+    mtimeMs: row[3] as number,
+    sizeBytes: row[4] as number,
+    syncedAt: row[5] as string,
+  }));
+}
+
 /**
  * Clear the entire cache (drop and recreate tables).
  */
@@ -631,5 +786,6 @@ export async function clearCache(): Promise<void> {
   db.run("DELETE FROM turns");
   db.run("DELETE FROM sessions");
   db.run("DELETE FROM session_files");
+  db.run("DELETE FROM plans");
   await saveDb();
 }

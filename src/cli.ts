@@ -7,7 +7,7 @@ import {
 } from "./parser/project-discovery.js";
 import { readAllRecords } from "./parser/session-reader.js";
 import { analyzeSession, type SessionAnalysis } from "./analysis/session-analyzer.js";
-import { syncProject, getProjectAnalyses, getCacheStats, clearCache } from "./cache/cache-manager.js";
+import { syncProject, getProjectAnalyses, getCacheStats, clearCache, syncPlans } from "./cache/cache-manager.js";
 import { aggregateProject, type ProjectAggregation } from "./analysis/project-aggregator.js";
 import { closeDb, getDb, getDbPath } from "./cache/db.js";
 import { stat } from "node:fs/promises";
@@ -975,6 +975,18 @@ async function cmdServe() {
     await syncProject(p.path);
   }
   process.stderr.write("\r" + " ".repeat(60) + "\r");
+
+  // Sync plan documents
+  process.stderr.write("Syncing plans...\r");
+  const planResult = await syncPlans({
+    onProgress: (msg) => process.stderr.write(`${msg}\r`),
+  });
+  process.stderr.write("\r" + " ".repeat(60) + "\r");
+  if (planResult.updated > 0 || planResult.removed > 0) {
+    process.stderr.write(
+      `Plans: ${planResult.total} total, ${planResult.updated} updated, ${planResult.removed} removed\n`
+    );
+  }
 
   await startServer({ port, host });
 

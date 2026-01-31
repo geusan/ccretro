@@ -1,6 +1,6 @@
 import type { Database } from "sql.js";
 
-const CURRENT_SCHEMA_VERSION = 6;
+const CURRENT_SCHEMA_VERSION = 7;
 
 /**
  * Initialize database schema. Creates tables if they don't exist.
@@ -172,4 +172,16 @@ function createTables(db: Database): void {
   db.run("CREATE INDEX IF NOT EXISTS idx_anomalies_project ON session_anomalies(project_path)");
   db.run("CREATE INDEX IF NOT EXISTS idx_weekly_project ON weekly_snapshots(project_path)");
   db.run("CREATE INDEX IF NOT EXISTS idx_weekly_week ON weekly_snapshots(week_start)");
+
+  // Plans table (independent of session data — survives session table drops)
+  db.run(`
+    CREATE TABLE IF NOT EXISTS plans (
+      filename TEXT PRIMARY KEY,
+      title TEXT,
+      summary TEXT,
+      mtime_ms INTEGER NOT NULL,
+      size_bytes INTEGER NOT NULL,
+      synced_at TEXT NOT NULL
+    )
+  `);
 }

@@ -3,6 +3,7 @@ import type { SessionPatternAnalysis } from "../analysis/session-pattern-analyze
 import type { ProjectAggregation } from "../analysis/project-aggregator.js";
 import type { ProjectInfo } from "../parser/project-discovery.js";
 import type { CrossSessionAnalysis } from "../analysis/cross-session-analyzer.js";
+import type { PlanEntry } from "../cache/cache-manager.js";
 
 // ─── Shared Layout ────────────────────────────────────────
 
@@ -138,6 +139,7 @@ tr:hover { background: var(--surface); }
 <nav>
   <a href="/">retro-claude</a>
   <a href="/">Dashboard</a>
+  <a href="/plans">Plans</a>
 </nav>
 ${content}
 <script src="https://unpkg.com/uplot@1.6.31/dist/uPlot.iife.min.js"><\/script>
@@ -676,4 +678,77 @@ ${turnsRows}
 <\/script>`;
 
   return layout(`Session \u2014 ${s.id.slice(0, 12)}`, content, scripts);
+}
+
+// ─── Plans List ──────────────────────────────────────────
+
+export function renderPlansPage(plans: PlanEntry[]): string {
+  const rows = plans
+    .map((p) => {
+      const date = new Date(p.mtimeMs);
+      const dateStr = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")} ${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+      const sizeKb = (p.sizeBytes / 1024).toFixed(1);
+      return `<tr>
+  <td><a href="/plan/${encodeURIComponent(p.filename)}">${esc(p.title ?? p.filename)}</a></td>
+  <td style="color:var(--fg-muted);font-size:0.85em">${esc(p.summary ?? "")}</td>
+  <td style="color:var(--fg-muted);font-size:0.85em">${esc(p.filename)}</td>
+  <td>${dateStr}</td>
+  <td>${sizeKb} KB</td>
+</tr>`;
+    })
+    .join("\n");
+
+  const content = `
+<h1>Plans</h1>
+<p style="color:var(--fg-muted);margin-bottom:1rem">${plans.length} plan documents in ~/.claude/plans/</p>
+<table>
+<thead>
+  <tr><th>Title</th><th>Summary</th><th>Filename</th><th>Modified</th><th>Size</th></tr>
+</thead>
+<tbody>
+${rows || '<tr><td colspan="5" class="empty">No plan documents found.</td></tr>'}
+</tbody>
+</table>`;
+
+  return layout("Plans", content);
+}
+
+// ─── Plan Detail ─────────────────────────────────────────
+
+export function renderPlanDetailPage(
+  filename: string,
+  title: string | null,
+  summary: string | null,
+  content: string,
+  mtimeMs: number | null
+): string {
+  const dateStr = mtimeMs
+    ? formatDate(new Date(mtimeMs).toISOString())
+    : "\u2014";
+
+  // Escape content for safe embedding in JSON
+  const contentJson = JSON.stringify(content);
+
+  const pageContent = `
+<a href="/plans" class="back-link">\u2190 Plans</a>
+<h1>${esc(title ?? filename)}</h1>
+${summary ? `<p style="color:var(--fg-muted);margin-bottom:0.5rem">${esc(summary)}</p>` : ""}
+<p style="color:var(--fg-muted);font-size:0.85em;margin-bottom:1.5rem">${esc(filename)} \u2014 ${dateStr}</p>
+<div id="md-content" class="card" style="line-height:1.7"></div>`;
+
+  const scripts = `
+<script src="https://unpkg.com/marked/marked.min.js"><\/script>
+<script>
+(function() {
+  var raw = ${contentJson};
+  var el = document.getElementById('md-content');
+  if (typeof marked !== 'undefined') {
+    el.innerHTML = marked.parse(raw);
+  } else {
+    el.innerHTML = '<pre>' + raw.replace(/&/g,'&amp;').replace(/</g,'&lt;') + '</pre>';
+  }
+})();
+<\/script>`;
+
+  return layout(`Plan \u2014 ${title ?? filename}`, pageContent, scripts);
 }

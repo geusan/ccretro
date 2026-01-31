@@ -1,8 +1,8 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { handleApiRequest } from "./api.js";
-import { renderDashboard, renderProjectPage, renderSessionPage } from "./templates.js";
+import { renderDashboard, renderProjectPage, renderSessionPage, renderPlansPage, renderPlanDetailPage } from "./templates.js";
 import { listProjects } from "../parser/project-discovery.js";
-import { syncProject, getProjectAnalyses, getCachedAnalysis } from "../cache/cache-manager.js";
+import { syncProject, getProjectAnalyses, getCachedAnalysis, getPlans } from "../cache/cache-manager.js";
 import { aggregateProject } from "../analysis/project-aggregator.js";
 import { getDb } from "../cache/db.js";
 import { analyzeSessionPatterns } from "../analysis/session-pattern-analyzer.js";
@@ -101,6 +101,50 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
 
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
       res.end(renderProjectPage(project, analyses, aggregation, crossSession, sessionMeta));
+      return;
+    }
+
+    // Plans list
+    if (pathname === "/plans") {
+      const plans = await getPlans();
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(renderPlansPage(plans));
+      return;
+    }
+
+    // Plan detail
+    const planMatch = pathname.match(/^\/plan\/(.+)$/);
+    if (planMatch) {
+      const filename = decodeURIComponent(planMatch[1]);
+
+      // Path traversal protection
+      if (filename.includes("/") || filename.includes("..")) {
+        res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
+        res.end("<h1>Invalid filename</h1>");
+        return;
+      }
+
+      const { readFile } = await import("node:fs/promises");
+      const { join } = await import("node:path");
+      const { homedir } = await import("node:os");
+      const plansDir = join(homedir(), ".claude", "plans");
+
+      try {
+        const content = await readFile(join(plansDir, filename), "utf-8");
+        const plans = await getPlans();
+        const meta = plans.find((p) => p.filename === filename);
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(renderPlanDetailPage(
+          filename,
+          meta?.title ?? null,
+          meta?.summary ?? null,
+          content,
+          meta?.mtimeMs ?? null
+        ));
+      } catch {
+        res.writeHead(404, { "Content-Type": "text/html; charset=utf-8" });
+        res.end("<h1>Plan not found</h1>");
+      }
       return;
     }
 
