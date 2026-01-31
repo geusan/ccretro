@@ -1,23 +1,28 @@
 import type { Database } from "sql.js";
 
-const CURRENT_SCHEMA_VERSION = 1;
+const CURRENT_SCHEMA_VERSION = 4;
 
 /**
  * Initialize database schema. Creates tables if they don't exist.
  * Uses user_version pragma for migration tracking.
  */
 export function initSchema(db: Database): void {
-  const result = db.exec("PRAGMA user_version");
-  const version = result[0]?.values[0]?.[0] as number ?? 0;
+  const versionRow = db.exec("PRAGMA user_version");
+  const currentVersion = (versionRow[0]?.values[0]?.[0] as number) ?? 0;
 
-  if (version < 1) {
-    migrateV1(db);
+  if (currentVersion < CURRENT_SCHEMA_VERSION) {
+    // Drop old tables and recreate with new schema
+    db.run("DROP TABLE IF EXISTS tool_uses");
+    db.run("DROP TABLE IF EXISTS turns");
+    db.run("DROP TABLE IF EXISTS sessions");
+    db.run("DROP TABLE IF EXISTS session_files");
   }
 
+  createTables(db);
   db.run(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION}`);
 }
 
-function migrateV1(db: Database): void {
+function createTables(db: Database): void {
   db.run(`
     CREATE TABLE IF NOT EXISTS session_files (
       session_id TEXT PRIMARY KEY,
@@ -75,6 +80,19 @@ function migrateV1(db: Database): void {
       tools_used TEXT,
       stop_reason TEXT,
       model TEXT,
+      -- V2 enriched columns
+      time_gap_seconds REAL,
+      tool_call_count INTEGER,
+      tool_result_size INTEGER,
+      thinking_used INTEGER DEFAULT 0,
+      text_block_count INTEGER,
+      api_errors INTEGER DEFAULT 0,
+      had_compaction INTEGER DEFAULT 0,
+      was_followed_by_correction INTEGER DEFAULT 0,
+      cwd TEXT,
+      -- V3 context tracking
+      context_tokens INTEGER,
+      context_ratio REAL,
       FOREIGN KEY (session_id) REFERENCES session_files(session_id)
     )
   `);

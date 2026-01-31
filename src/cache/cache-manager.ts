@@ -109,15 +109,25 @@ function cacheSessionAnalysis(
   db.run("DELETE FROM tool_uses WHERE session_id = ?", [sessionId]);
 
   // Insert turns
-  for (const turn of analysis.turns) {
+  for (let i = 0; i < analysis.turns.length; i++) {
+    const turn = analysis.turns[i];
+    const prevTurn = i > 0 ? analysis.turns[i - 1] : null;
+    const timeGapSeconds = prevTurn
+      ? (new Date(turn.timestamp).getTime() - new Date(prevTurn.timestamp).getTime()) / 1000
+      : null;
+
     db.run(
       `INSERT INTO turns (
         session_id, turn_index, timestamp, prompt_text, prompt_length,
         input_tokens, output_tokens, tool_errors, corrections,
         pqs_total, pqs_first_attempt, pqs_token_efficiency,
         pqs_error_avoidance, pqs_completion,
-        tools_used, stop_reason, model
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        tools_used, stop_reason, model,
+        time_gap_seconds, tool_call_count, tool_result_size,
+        thinking_used, text_block_count, api_errors,
+        had_compaction, was_followed_by_correction, cwd,
+        context_tokens, context_ratio
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         sessionId,
         turn.index,
@@ -136,6 +146,17 @@ function cacheSessionAnalysis(
         JSON.stringify(turn.toolsUsed),
         turn.stopReason,
         turn.model,
+        timeGapSeconds,
+        turn.toolCallCount,
+        turn.toolResultSize,
+        turn.thinkingUsed ? 1 : 0,
+        turn.textBlockCount,
+        turn.apiErrors,
+        turn.hadCompaction ? 1 : 0,
+        turn.wasFollowedByCorrection ? 1 : 0,
+        turn.cwd,
+        turn.contextTokens,
+        turn.contextRatio,
       ]
     );
 

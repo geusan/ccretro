@@ -8,7 +8,7 @@ import type {
 import type { Turn } from "./turn-builder.js";
 import { buildTurns } from "./turn-builder.js";
 import { detectWaste, type WasteReport } from "./waste-detector.js";
-import { estimateCost } from "../utils/cost.js";
+import { estimateCost, getContextWindow } from "../utils/cost.js";
 
 export interface TurnAnalysis {
   index: number;
@@ -29,6 +29,18 @@ export interface TurnAnalysis {
     completion: number;
     total: number;
   };
+  // V2 enriched fields
+  toolCallCount: number;
+  toolResultSize: number;
+  thinkingUsed: boolean;
+  textBlockCount: number;
+  apiErrors: number;
+  hadCompaction: boolean;
+  wasFollowedByCorrection: boolean;
+  cwd: string | null;
+  // V3 context tracking
+  contextTokens: number;
+  contextRatio: number;
 }
 
 export interface SessionAnalysis {
@@ -137,7 +149,8 @@ export function analyzeSession(
   const cost = estimateCost(totalUsage, primaryModel ?? "claude-sonnet-4-5-20250929");
 
   // Analyze turns
-  const turnAnalyses = turns.map((turn) => analyzeTurn(turn, turns));
+  const sessionModel = primaryModel ?? "claude-sonnet-4-5-20250929";
+  const turnAnalyses = turns.map((turn) => analyzeTurn(turn, turns, sessionModel));
 
   // Waste detection
   const waste = detectWaste(turns, records);
@@ -205,8 +218,18 @@ export function analyzeSession(
   };
 }
 
-function analyzeTurn(turn: Turn, allTurns: Turn[]): TurnAnalysis {
+function analyzeTurn(turn: Turn, allTurns: Turn[], sessionModel: string): TurnAnalysis {
   const pqs = computeStructuralPQS(turn, allTurns);
+
+  const model = turn.model ?? sessionModel;
+  const contextWindow = getContextWindow(model);
+  const contextTokens =
+    turn.usage.input_tokens +
+    turn.usage.cache_creation_input_tokens +
+    turn.usage.cache_read_input_tokens;
+  const contextRatio = contextWindow > 0
+    ? Math.round((contextTokens / contextWindow) * 1000) / 1000
+    : 0;
 
   return {
     index: turn.index,
@@ -221,6 +244,16 @@ function analyzeTurn(turn: Turn, allTurns: Turn[]): TurnAnalysis {
     stopReason: turn.stopReason,
     model: turn.model,
     structuralPQS: pqs,
+    toolCallCount: turn.toolCallCount,
+    toolResultSize: turn.toolResultSize,
+    thinkingUsed: turn.thinkingUsed,
+    textBlockCount: turn.textBlockCount,
+    apiErrors: turn.apiErrors,
+    hadCompaction: turn.hadCompaction,
+    wasFollowedByCorrection: turn.wasFollowedByCorrection,
+    cwd: turn.cwd,
+    contextTokens,
+    contextRatio,
   };
 }
 

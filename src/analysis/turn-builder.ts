@@ -41,6 +41,21 @@ export interface Turn {
   corrections: number;
   /** All raw records belonging to this turn */
   records: SessionRecord[];
+  // ── V2 enriched fields ──
+  /** Total number of tool calls (not unique — includes duplicates) */
+  toolCallCount: number;
+  /** Sum of tool result content lengths in bytes */
+  toolResultSize: number;
+  /** Whether the assistant used thinking blocks */
+  thinkingUsed: boolean;
+  /** Number of text content blocks in assistant response */
+  textBlockCount: number;
+  /** Number of API errors (system records with subtype=api_error) in this turn */
+  apiErrors: number;
+  /** Whether context compaction occurred in this turn */
+  hadCompaction: boolean;
+  /** Working directory at the start of this turn */
+  cwd: string | null;
 }
 
 /**
@@ -198,6 +213,30 @@ function buildSingleTurn(
 
   const toolsUsed = [...new Set(toolUses.map((t) => t.name))];
 
+  // V2 enriched fields
+  const thinkingUsed = assistantBlocks.some((b) => b.type === "thinking");
+  const textBlockCount = assistantBlocks.filter((b) => b.type === "text").length;
+  const toolCallCount = toolUses.length;
+  const toolResultSize = toolResults.reduce(
+    (sum, r) => sum + (r.content?.length ?? 0),
+    0
+  );
+
+  let apiErrors = 0;
+  let hadCompaction = false;
+  let cwd: string | null = null;
+
+  for (const rec of records) {
+    if (rec.type === "system") {
+      const sys = rec as SystemRecord;
+      if (sys.subtype === "api_error") apiErrors++;
+      if (sys.subtype === "compact_boundary") hadCompaction = true;
+    }
+    if (rec.type === "user" && !cwd) {
+      cwd = (rec as UserRecord).cwd ?? null;
+    }
+  }
+
   return {
     index,
     promptText,
@@ -216,6 +255,13 @@ function buildSingleTurn(
     wasFollowedByCorrection: false,
     corrections: 0,
     records,
+    toolCallCount,
+    toolResultSize,
+    thinkingUsed,
+    textBlockCount,
+    apiErrors,
+    hadCompaction,
+    cwd,
   };
 }
 
