@@ -95,6 +95,29 @@ export function detectWaste(
       totalWasteTokens += turns[corr.turnIndex].outputTokens;
     }
   }
+  // Duplicate prompts waste = output tokens of the later (redundant) turn
+  const countedDupTurns = new Set<number>();
+  for (const dup of duplicatePrompts) {
+    if (!countedDupTurns.has(dup.turnB) && dup.turnB < turns.length) {
+      totalWasteTokens += turns[dup.turnB].outputTokens;
+      countedDupTurns.add(dup.turnB);
+    }
+  }
+  // Inefficient tool waste = proportional output tokens for each inefficient tool call
+  for (const ineff of inefficientTools) {
+    if (ineff.turnIndex < turns.length) {
+      const turn = turns[ineff.turnIndex];
+      const tokensPerTool = turn.outputTokens / Math.max(turn.toolUses.length, 1);
+      totalWasteTokens += Math.round(tokensPerTool);
+    }
+  }
+  // Context compaction waste = output tokens of turns where compaction occurred
+  // (compacted context means prior work was partially lost, requiring regeneration)
+  for (const turn of turns) {
+    if (turn.hadCompaction) {
+      totalWasteTokens += turn.outputTokens;
+    }
+  }
 
   const totalOutputTokens = turns.reduce((s, t) => s + t.outputTokens, 0);
   const wasteRate =
