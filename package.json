@@ -1,0 +1,36 @@
+{
+  "name": "review-claude",
+  "version": "0.1.0",
+  "description": "Claude Code retrospective analysis tool — analyze prompt quality, waste, and usage patterns",
+  "type": "module",
+  "bin": {
+    "review-claude": "dist/cli.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsc --watch",
+    "start": "node dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "commands"
+  ],
+  "keywords": [
+    "claude-code",
+    "retrospective",
+    "analysis",
+    "prompt-quality",
+    "ai-coding"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "typescript": "^5.5.0",
+    "@types/node": "^22.0.0"
+  }
+}
