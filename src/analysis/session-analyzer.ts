@@ -223,10 +223,7 @@ function analyzeTurn(turn: Turn, allTurns: Turn[], sessionModel: string): TurnAn
 
   const model = turn.model ?? sessionModel;
   const contextWindow = getContextWindow(model);
-  const contextTokens =
-    turn.usage.input_tokens +
-    turn.usage.cache_creation_input_tokens +
-    turn.usage.cache_read_input_tokens;
+  const contextTokens = turn.lastCallContextTokens;
   const contextRatio = contextWindow > 0
     ? Math.round((contextTokens / contextWindow) * 1000) / 1000
     : 0;

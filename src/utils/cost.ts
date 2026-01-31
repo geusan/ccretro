@@ -1,19 +1,21 @@
 import type { TokenUsage } from "../parser/session-types.js";
 
-interface ModelPricing {
+interface ModelConfig {
   inputPerMillion: number;
   outputPerMillion: number;
   cacheCreatePerMillion: number;
   cacheReadPerMillion: number;
+  contextWindow: number;
 }
 
-const PRICING: Record<string, ModelPricing> = {
+const MODELS: Record<string, ModelConfig> = {
   // Opus 4.5
   "claude-opus-4-5-20251101": {
     inputPerMillion: 15,
     outputPerMillion: 75,
     cacheCreatePerMillion: 18.75,
     cacheReadPerMillion: 1.5,
+    contextWindow: 200_000,
   },
   // Sonnet 4.5
   "claude-sonnet-4-5-20250929": {
@@ -21,6 +23,7 @@ const PRICING: Record<string, ModelPricing> = {
     outputPerMillion: 15,
     cacheCreatePerMillion: 3.75,
     cacheReadPerMillion: 0.3,
+    contextWindow: 200_000,
   },
   // Haiku 3.5
   "claude-haiku-3-5-20241022": {
@@ -28,32 +31,28 @@ const PRICING: Record<string, ModelPricing> = {
     outputPerMillion: 4,
     cacheCreatePerMillion: 1,
     cacheReadPerMillion: 0.08,
+    contextWindow: 200_000,
   },
 };
 
-// Default to Sonnet pricing for unknown models
-const DEFAULT_PRICING: ModelPricing = PRICING["claude-sonnet-4-5-20250929"];
+const DEFAULT_MODEL: ModelConfig = MODELS["claude-sonnet-4-5-20250929"];
 
-function getPricing(model: string): ModelPricing {
-  // Try exact match
-  if (PRICING[model]) return PRICING[model];
+function getModel(model: string): ModelConfig {
+  if (MODELS[model]) return MODELS[model];
 
-  // Try prefix match
-  if (model.includes("opus")) {
-    return PRICING["claude-opus-4-5-20251101"];
-  }
-  if (model.includes("haiku")) {
-    return PRICING["claude-haiku-3-5-20241022"];
-  }
-  if (model.includes("sonnet")) {
-    return PRICING["claude-sonnet-4-5-20250929"];
-  }
+  if (model.includes("opus")) return MODELS["claude-opus-4-5-20251101"];
+  if (model.includes("haiku")) return MODELS["claude-haiku-3-5-20241022"];
+  if (model.includes("sonnet")) return MODELS["claude-sonnet-4-5-20250929"];
 
-  return DEFAULT_PRICING;
+  return DEFAULT_MODEL;
+}
+
+export function getContextWindow(model: string): number {
+  return getModel(model).contextWindow;
 }
 
 export function estimateCost(usage: TokenUsage, model: string): number {
-  const pricing = getPricing(model);
+  const pricing = getModel(model);
   const cost =
     (usage.input_tokens * pricing.inputPerMillion +
       usage.output_tokens * pricing.outputPerMillion +

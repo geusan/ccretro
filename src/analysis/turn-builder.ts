@@ -56,6 +56,8 @@ export interface Turn {
   hadCompaction: boolean;
   /** Working directory at the start of this turn */
   cwd: string | null;
+  /** Context tokens from the last API call (input + cache_creation + cache_read) */
+  lastCallContextTokens: number;
 }
 
 /**
@@ -162,6 +164,7 @@ function buildSingleTurn(
   let inputTokens = 0;
   let stopReason: string | null = null;
   let model: string | null = null;
+  let lastCallContextTokens = 0;
   const usage: TokenUsage = {
     input_tokens: 0,
     output_tokens: 0,
@@ -184,6 +187,11 @@ function buildSingleTurn(
         usage.cache_read_input_tokens += u.cache_read_input_tokens ?? 0;
         outputTokens += u.output_tokens ?? 0;
         inputTokens += u.input_tokens ?? 0;
+        // Track the last API call's context size (not cumulative)
+        lastCallContextTokens =
+          (u.input_tokens ?? 0) +
+          (u.cache_creation_input_tokens ?? 0) +
+          (u.cache_read_input_tokens ?? 0);
       }
 
       if (Array.isArray(asst.message.content)) {
@@ -262,6 +270,7 @@ function buildSingleTurn(
     apiErrors,
     hadCompaction,
     cwd,
+    lastCallContextTokens,
   };
 }
 
