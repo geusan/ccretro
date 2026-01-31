@@ -73,6 +73,29 @@ retro-claude sync --project /path/to/project
 retro-claude aggregate --project /path/to/project --since 2025-01-27 --json
 ```
 
+### 웹 대시보드
+
+로컬 웹 서버를 실행하여 브라우저에서 분석 결과를 시각적으로 확인한다.
+
+```bash
+retro-claude serve                          # http://127.0.0.1:3000
+retro-claude serve --port 8080 --host 0.0.0.0
+```
+
+**페이지 구성**:
+
+| 페이지 | URL | 내용 |
+|--------|-----|------|
+| 대시보드 | `/` | 프로젝트 목록, Avg PQS, 비용, PQS 트렌드 |
+| 프로젝트 상세 | `/project/:name` | 세션 테이블, 일별 PQS/세션 수 차트 (uPlot), Top Tools |
+| 세션 드릴다운 | `/session/:id` | 메타데이터, 턴별 PQS 차트 + MA(5), 위상 분할, PQS dip/recovery, 낭비 리포트 |
+
+JSON API도 `/api/projects`, `/api/sessions`, `/api/session/:id`, `/api/aggregate` 경로로 제공한다.
+
+- GitHub 다크 테마 UI (인라인 CSS, 외부 의존성 없음)
+- [uPlot](https://github.com/leeoniya/uPlot) CDN으로 경량 차트 렌더링 (~35KB)
+- localhost 바인딩으로 외부 접근 차단
+
 ### 캐시 관리
 
 ```bash
@@ -137,6 +160,34 @@ Haiku와 Sonnet은 병렬 실행되어 지연 시간을 최소화한다.
 | `crash` | 후반부 급락 후 미회복 |
 | `mixed` | 위 패턴에 해당하지 않음 |
 
+### 턴 V2 메타데이터
+
+턴별로 수집되는 확장 메타데이터:
+
+| 필드 | 설명 |
+|------|------|
+| `toolCallCount` | 턴 내 총 도구 호출 횟수 |
+| `toolResultSize` | 도구 결과 합산 크기 (bytes) |
+| `thinkingUsed` | thinking block 사용 여부 |
+| `textBlockCount` | 응답 내 텍스트 블록 수 |
+| `apiErrors` | API 에러 발생 횟수 |
+| `hadCompaction` | 컨텍스트 컴팩션 발생 여부 |
+| `wasFollowedByCorrection` | 직후 수정 요청 여부 |
+| `cwd` | 턴 시작 시 작업 디렉터리 |
+| `timeGapSeconds` | 이전 턴과의 시간 간격 |
+| `contextTokens` / `contextRatio` | 컨텍스트 토큰 수 및 비율 |
+
+### 크로스-세션 분석
+
+프로젝트 단위로 세션 간 통계를 자동 계산한다 (`syncProject` 시 백필):
+
+| 분석 | 저장 위치 | 설명 |
+|------|-----------|------|
+| EWMA | `project_analytics` | PQS 지수이동평균 (α=0.3). 최근 세션에 가중치를 두어 성장/정체 추적 |
+| Z-Score 이상치 | `session_anomalies` | \|z\| ≥ 2.5인 세션 플래그 (최소 10세션). PQS 양방향, waste/error 상향만 탐지 |
+| 주간 스냅샷 | `weekly_snapshots` | ISO 주 단위 집계 (PQS, waste, error, 비용, 시간, 패턴 분포 JSON) |
+| 세션 패턴 캐싱 | `sessions.session_pattern` | 패턴 분류 결과를 DB에 캐싱하여 재계산 방지 |
+
 ## 아키텍처
 
 ```
@@ -151,10 +202,11 @@ Haiku와 Sonnet은 병렬 실행되어 지연 시간을 최소화한다.
                    └──────────┘     │ .db            │
                         │           └───────┬────────┘
                         ▼                   │
-                   ┌──────────┐             │
-                   │ CLI /    │◀────────────┘
-                   │ Commands │  SQL 집계
-                   └──────────┘
+                ┌───────────────┐           │
+                │ CLI / Slash   │◀──────────┘
+                │ Commands /    │  SQL 집계
+                │ Web Dashboard │
+                └───────────────┘
 ```
 
 ### 디렉터리 구조
@@ -166,18 +218,34 @@ src/
 │   ├── session-reader.ts      # JSONL 스트리밍 파서
 │   └── session-types.ts       # 레코드 타입 정의
 ├── analysis/                # 분석 엔진
-│   ├── turn-builder.ts        # 레코드 → 턴 집계
+│   ├── turn-builder.ts        # 레코드 → 턴 집계 (V2 메타데이터 포함)
 │   ├── session-analyzer.ts    # PQS 계산, 세션 분석
 │   ├── waste-detector.ts      # 낭비 패턴 탐지
-│   ├── session-pattern-analyzer.ts  # 세션 내 PQS 패턴 분류
+│   ├── session-pattern-analyzer.ts  # 세션 내 PQS 패턴 분류 (dip/recovery/phase/cluster)
 │   └── project-aggregator.ts  # SQL 기반 프로젝트 집계
 ├── cache/                   # SQLite 캐시 레이어
 │   ├── db.ts                  # DB 초기화, 영속화
-│   ├── schema.ts              # 테이블 스키마, 마이그레이션
-│   └── cache-manager.ts       # 동기화, 조회, 통계
+│   ├── schema.ts              # 테이블 스키마 v5, 마이그레이션
+│   └── cache-manager.ts       # 동기화, 조회, 통계, 크로스-세션 백필
+├── server/                  # 로컬 웹 대시보드
+│   ├── http-server.ts         # node:http 라우팅, 서버 시작
+│   ├── templates.ts           # HTML 템플릿 (GitHub 다크 테마, uPlot 차트)
+│   └── api.ts                 # JSON API 핸들러
 ├── utils/
 │   └── cost.ts                # 모델별 비용 계산
 └── cli.ts                   # CLI 엔트리포인트
+```
+
+### DB 스키마 (v5)
+
+```
+session_files          세션 파일 메타데이터 (mtime/size 기반 변경 감지)
+sessions               세션 요약 (PQS, waste, error, cost, pattern)
+turns                  턴별 상세 (PQS 컴포넌트, V2 메타데이터, 컨텍스트)
+tool_uses              도구 사용 기록 (이름, 에러 여부)
+project_analytics      프로젝트 통계 (EWMA, mean/stddev)
+session_anomalies      이상치 플래그 (z-score)
+weekly_snapshots       주간 스냅샷 (집계 + 패턴 분포)
 ```
 
 ### 캐시 전략
@@ -185,7 +253,8 @@ src/
 - **저장 위치**: `~/.claude/review-claude.db` (sql.js WASM, 네이티브 빌드 불필요)
 - **무효화**: 파일 mtime + size 비교로 변경 감지
 - **성능**: 459세션 재동기화 ~0.12초 (캐시 히트 시)
-- **스키마 버전**: SQLite `PRAGMA user_version`으로 마이그레이션 관리
+- **스키마 버전**: SQLite `PRAGMA user_version`으로 마이그레이션 관리 (현재 v5)
+- **백필**: `syncProject()` 완료 후 패턴 분류 → EWMA/통계 → z-score → 주간 스냅샷 자동 계산
 
 ## 의존성
 
