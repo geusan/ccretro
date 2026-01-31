@@ -19,6 +19,7 @@ import {
 } from "./analysis/session-pattern-analyzer.js";
 import { getCrossSessionAnalysis, type CrossSessionAnalysis } from "./analysis/cross-session-analyzer.js";
 import { startServer } from "./server/http-server.js";
+import { buildCoachingData, type SessionCoachingData } from "./analysis/prompt-coach.js";
 
 const args = process.argv.slice(2);
 const command = args[0];
@@ -65,6 +66,9 @@ async function main() {
       case "anomalies":
         await cmdAnomalies();
         break;
+      case "coach":
+        await cmdCoach();
+        break;
       case "serve":
         await cmdServe();
         break;
@@ -95,6 +99,8 @@ Commands:
   patterns --session <id>          Analyze intra-session PQS patterns
   patterns --project <path>        Analyze patterns for recent sessions
   anomalies --project <path>       Show anomalous sessions (z-score outliers)
+  coach --session <id>             Analyze prompt quality and get coaching data
+  coach --project <path>           Coach recent sessions
   sync --project <path>            Sync project sessions to cache
   aggregate --project <path>       Aggregate project-level statistics
   serve                            Start local web dashboard
@@ -867,6 +873,93 @@ function printPatternAnalysis(a: SessionPatternAnalysis) {
     for (const ins of a.insights) {
       console.log(`  * ${ins.description}`);
       console.log(`    -> ${ins.recommendation}`);
+    }
+  }
+}
+
+async function cmdCoach() {
+  const sessionId = getFlag("session");
+  const project = getFlag("project");
+  const since = getFlag("since");
+  const limitStr = getFlag("limit");
+  const limit = limitStr ? parseInt(limitStr, 10) : 5;
+
+  if (sessionId) {
+    // Single session coaching
+    const found = await findSessionFile(sessionId);
+    if (!found) {
+      console.error(`Session not found: ${sessionId}`);
+      process.exit(1);
+    }
+
+    const records = await readAllRecords(found.filePath);
+    const analysis = analyzeSession(records, sessionId, found.project.path);
+    const coaching = buildCoachingData(analysis);
+
+    if (isJson) {
+      console.log(JSON.stringify(coaching, null, 2));
+    } else {
+      printCoachingReport(coaching);
+    }
+  } else if (project) {
+    // Sync first
+    await syncProject(project, {
+      since,
+      onProgress: (msg) => {
+        if (!isJson) process.stderr.write(`\r${msg}`);
+      },
+    });
+    if (!isJson) process.stderr.write("\r");
+
+    const analyses = await getProjectAnalyses(project, { since, limit });
+    const coachings = analyses.map((a) => buildCoachingData(a));
+
+    if (isJson) {
+      console.log(JSON.stringify(coachings, null, 2));
+    } else {
+      for (const c of coachings) {
+        printCoachingReport(c);
+        console.log("\n" + "─".repeat(60) + "\n");
+      }
+    }
+  } else {
+    console.error("Error: --session <id> or --project <path> is required");
+    process.exit(1);
+  }
+}
+
+function printCoachingReport(c: SessionCoachingData) {
+  console.log(`Session: ${c.sessionId}`);
+  console.log(`Avg PTQS: ${c.avgPTQS}/100 | Avg PQS: ${c.avgStructuralPQS}/100 | Correlation: ${c.correlation}`);
+
+  if (c.habitPatterns.length > 0) {
+    console.log(`\nHabit Patterns:`);
+    for (const h of c.habitPatterns) {
+      console.log(`  [${h.pattern}] freq=${h.frequency} avgPTQS=${h.avgPTQS} avgPQS=${h.avgPQS}`);
+      console.log(`    → ${h.suggestion}`);
+    }
+  }
+
+  if (c.similarPairs.length > 0) {
+    console.log(`\nSimilar Prompts, Different Outcomes:`);
+    for (const p of c.similarPairs) {
+      console.log(`  turn ${p.turnA} vs ${p.turnB} (sim=${p.similarity}) PTQS diff=${p.ptqsDiff} PQS diff=${p.pqsDiff}`);
+    }
+  }
+
+  console.log(`\nTurn-by-turn:`);
+  for (const t of c.turns) {
+    const grade =
+      t.ptqs.total >= 70 ? "A" :
+      t.ptqs.total >= 50 ? "B" :
+      t.ptqs.total >= 30 ? "C" : "D";
+    const prompt = t.promptText.slice(0, 80).replace(/\n/g, " ");
+    console.log(`  [${t.turnIndex}] ${grade} PTQS=${t.ptqs.total} PQS=${t.structuralPQS} gap=${t.gap > 0 ? "+" : ""}${t.gap} [${t.category}]`);
+    console.log(`      "${prompt}${t.promptText.length > 80 ? "..." : ""}"`);
+    if (t.ptqs.issues.length > 0) {
+      for (const issue of t.ptqs.issues) {
+        console.log(`      ${issue.severity === "high" ? "!!" : "! "} ${issue.description}`);
+      }
     }
   }
 }

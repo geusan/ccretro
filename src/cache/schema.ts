@@ -1,6 +1,6 @@
 import type { Database } from "sql.js";
 
-const CURRENT_SCHEMA_VERSION = 5;
+const CURRENT_SCHEMA_VERSION = 6;
 
 /**
  * Initialize database schema. Creates tables if they don't exist.
@@ -94,6 +94,12 @@ function createTables(db: Database): void {
       -- V3 context tracking
       context_tokens INTEGER,
       context_ratio REAL,
+      -- V4 prompt coaching (PTQS)
+      ptqs_total INTEGER,
+      ptqs_specificity INTEGER,
+      ptqs_clarity INTEGER,
+      ptqs_scope INTEGER,
+      ptqs_context INTEGER,
       FOREIGN KEY (session_id) REFERENCES session_files(session_id)
     )
   `);

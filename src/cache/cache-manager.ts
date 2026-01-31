@@ -12,6 +12,7 @@ import {
   type SessionAnalysis,
 } from "../analysis/session-analyzer.js";
 import { analyzeSessionPatterns } from "../analysis/session-pattern-analyzer.js";
+import { computePTQS } from "../analysis/prompt-coach.js";
 
 interface CacheEntry {
   sessionId: string;
@@ -117,6 +118,8 @@ function cacheSessionAnalysis(
       ? (new Date(turn.timestamp).getTime() - new Date(prevTurn.timestamp).getTime()) / 1000
       : null;
 
+    const ptqs = computePTQS(turn.promptText);
+
     db.run(
       `INSERT INTO turns (
         session_id, turn_index, timestamp, prompt_text, prompt_length,
@@ -127,8 +130,9 @@ function cacheSessionAnalysis(
         time_gap_seconds, tool_call_count, tool_result_size,
         thinking_used, text_block_count, api_errors,
         had_compaction, was_followed_by_correction, cwd,
-        context_tokens, context_ratio
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        context_tokens, context_ratio,
+        ptqs_total, ptqs_specificity, ptqs_clarity, ptqs_scope, ptqs_context
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         sessionId,
         turn.index,
@@ -158,6 +162,11 @@ function cacheSessionAnalysis(
         turn.cwd,
         turn.contextTokens,
         turn.contextRatio,
+        ptqs.total,
+        ptqs.specificity,
+        ptqs.clarity,
+        ptqs.scope,
+        ptqs.contextProvision,
       ]
     );
 
