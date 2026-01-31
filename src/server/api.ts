@@ -1,0 +1,125 @@
+import type { ServerResponse } from "node:http";
+import { listProjects } from "../parser/project-discovery.js";
+import { syncProject, getProjectAnalyses, getCachedAnalysis } from "../cache/cache-manager.js";
+import { aggregateProject } from "../analysis/project-aggregator.js";
+import { getDb } from "../cache/db.js";
+import { analyzeSessionPatterns } from "../analysis/session-pattern-analyzer.js";
+
+function json(res: ServerResponse, data: unknown, status = 200): void {
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Access-Control-Allow-Origin": "*",
+  });
+  res.end(JSON.stringify(data));
+}
+
+export async function handleApiRequest(
+  pathname: string,
+  query: Record<string, string>,
+  res: ServerResponse
+): Promise<void> {
+  try {
+    // GET /api/projects
+    if (pathname === "/api/projects") {
+      const projects = await listProjects();
+      const result = await Promise.all(
+        projects.map(async (p) => {
+          const agg = await aggregateProject(p.path);
+          return {
+            path: p.path,
+            encodedName: p.encodedName,
+            sessionCount: p.sessionCount,
+            avgPQS: agg?.avgPQS ?? null,
+            totalCostUsd: agg?.totalCostUsd ?? null,
+            pqsTrend: agg?.pqsTrend ?? null,
+          };
+        })
+      );
+      json(res, result);
+      return;
+    }
+
+    // GET /api/sessions?project=X&since=Y&limit=N
+    if (pathname === "/api/sessions") {
+      const project = query.project;
+      if (!project) {
+        json(res, { error: "project parameter required" }, 400);
+        return;
+      }
+
+      const projects = await listProjects();
+      const projectInfo = projects.find(
+        (p) => p.path === project || p.encodedName === project || p.path.endsWith(project)
+      );
+      const resolvedPath = projectInfo?.path ?? project;
+
+      await syncProject(resolvedPath, { since: query.since });
+      const analyses = await getProjectAnalyses(resolvedPath, {
+        since: query.since,
+        limit: query.limit ? parseInt(query.limit, 10) : undefined,
+      });
+
+      const result = analyses.map((a) => ({
+        sessionId: a.session.id,
+        startTime: a.session.startTime,
+        endTime: a.session.endTime,
+        durationMinutes: a.session.durationMinutes,
+        branch: a.session.branch,
+        model: a.session.model,
+        messageCount: a.session.messageCount,
+        avgPQS: a.summary.avgPQS,
+        wasteRate: a.summary.wasteRate,
+        errorRate: a.summary.errorRate,
+        estimatedCostUsd: a.tokens.estimatedCostUsd,
+        totalTurns: a.summary.totalTurns,
+      }));
+
+      json(res, result);
+      return;
+    }
+
+    // GET /api/session/:id
+    const sessionMatch = pathname.match(/^\/api\/session\/(.+)$/);
+    if (sessionMatch) {
+      const sessionId = decodeURIComponent(sessionMatch[1]);
+      const db = await getDb();
+      const analysis = getCachedAnalysis(db, sessionId);
+      if (!analysis) {
+        json(res, { error: "Session not found" }, 404);
+        return;
+      }
+      const patterns = analyzeSessionPatterns(db, sessionId);
+      json(res, { analysis, patterns });
+      return;
+    }
+
+    // GET /api/aggregate?project=X&since=Y
+    if (pathname === "/api/aggregate") {
+      const project = query.project;
+      if (!project) {
+        json(res, { error: "project parameter required" }, 400);
+        return;
+      }
+
+      const projects = await listProjects();
+      const projectInfo = projects.find(
+        (p) => p.path === project || p.encodedName === project || p.path.endsWith(project)
+      );
+      const resolvedPath = projectInfo?.path ?? project;
+
+      await syncProject(resolvedPath, { since: query.since });
+      const aggregation = await aggregateProject(resolvedPath, { since: query.since });
+      if (!aggregation) {
+        json(res, { error: "No data found" }, 404);
+        return;
+      }
+      json(res, aggregation);
+      return;
+    }
+
+    json(res, { error: "Not found" }, 404);
+  } catch (err) {
+    console.error("API error:", err);
+    json(res, { error: String(err) }, 500);
+  }
+}

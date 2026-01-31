@@ -9,9 +9,15 @@ import { readAllRecords } from "./parser/session-reader.js";
 import { analyzeSession, type SessionAnalysis } from "./analysis/session-analyzer.js";
 import { syncProject, getProjectAnalyses, getCacheStats, clearCache } from "./cache/cache-manager.js";
 import { aggregateProject, type ProjectAggregation } from "./analysis/project-aggregator.js";
-import { closeDb, getDbPath } from "./cache/db.js";
+import { closeDb, getDb, getDbPath } from "./cache/db.js";
 import { stat } from "node:fs/promises";
 import type { AssistantRecord } from "./parser/session-types.js";
+import {
+  analyzeSessionPatterns,
+  type SessionPatternAnalysis,
+  type PromptCategory,
+} from "./analysis/session-pattern-analyzer.js";
+import { startServer } from "./server/http-server.js";
 
 const args = process.argv.slice(2);
 const command = args[0];
@@ -52,6 +58,12 @@ async function main() {
       case "cache-clear":
         await cmdCacheClear();
         break;
+      case "patterns":
+        await cmdPatterns();
+        break;
+      case "serve":
+        await cmdServe();
+        break;
       case "help":
       case "--help":
       case "-h":
@@ -69,15 +81,18 @@ async function main() {
 }
 
 function printHelp() {
-  console.log(`review-claude — Claude Code retrospective analysis tool
+  console.log(`retro-claude — Claude Code retrospective analysis tool
 
 Commands:
   list-projects                    List all Claude Code projects
   list-sessions --project <path>   List sessions for a project
   analyze --session <id>           Analyze a specific session
   analyze --project <path>         Analyze recent sessions in a project
+  patterns --session <id>          Analyze intra-session PQS patterns
+  patterns --project <path>        Analyze patterns for recent sessions
   sync --project <path>            Sync project sessions to cache
   aggregate --project <path>       Aggregate project-level statistics
+  serve                            Start local web dashboard
   cache-status                     Show cache statistics
   cache-clear                      Clear the cache
 
@@ -86,6 +101,8 @@ Options:
   --since <date> Filter sessions from this date (ISO format)
   --limit <n>    Limit number of results
   --no-cache     Skip cache (re-analyze from JSONL)
+  --port <n>     Port for serve command (default: 3000)
+  --host <addr>  Host for serve command (default: 127.0.0.1)
   --help         Show this help
 `);
 }
@@ -512,6 +529,269 @@ function printAggregation(a: ProjectAggregation) {
       );
     }
   }
+}
+
+async function cmdPatterns() {
+  const sessionId = getFlag("session");
+  const project = getFlag("project");
+  const since = getFlag("since");
+  const limitStr = getFlag("limit");
+  const limit = limitStr ? parseInt(limitStr, 10) : 5;
+
+  if (!sessionId && !project) {
+    console.error("Error: --session <id> or --project <path> is required");
+    process.exit(1);
+  }
+
+  // Ensure cache is populated
+  if (project) {
+    await syncProject(project, {
+      since,
+      onProgress: (msg) => {
+        if (!isJson) process.stderr.write(`\r${msg}`);
+      },
+    });
+    if (!isJson) process.stderr.write("\r");
+  }
+
+  const db = await getDb();
+
+  if (sessionId) {
+    // Sync the session's project first if needed
+    const found = await findSessionFile(sessionId);
+    if (found) {
+      await syncProject(found.project.path, {
+        onProgress: (msg) => {
+          if (!isJson) process.stderr.write(`\r${msg}`);
+        },
+      });
+      if (!isJson) process.stderr.write("\r");
+    }
+
+    const result = analyzeSessionPatterns(db, sessionId);
+    if (!result) {
+      console.error("Session not found or too few turns (need >= 3)");
+      process.exit(1);
+    }
+
+    if (isJson) {
+      console.log(JSON.stringify(result, null, 2));
+    } else {
+      printPatternAnalysis(result);
+    }
+  } else if (project) {
+    // Get recent sessions from cache
+    const projects = await listProjects();
+    const projectInfo = projects.find(
+      (p) =>
+        p.path === project ||
+        p.encodedName === project ||
+        p.path.endsWith(project)
+    );
+    const resolvedPath = projectInfo?.path ?? project;
+
+    let query = "SELECT session_id, total_turns FROM sessions WHERE project_path = ?";
+    const params: (string | number)[] = [resolvedPath];
+    if (since) {
+      query += " AND start_time >= ?";
+      params.push(since);
+    }
+    query += " ORDER BY start_time DESC";
+    if (limit) {
+      query += " LIMIT ?";
+      params.push(limit);
+    }
+
+    const rows = db.exec(query, params);
+    if (!rows[0] || rows[0].values.length === 0) {
+      console.error("No sessions found");
+      process.exit(1);
+    }
+
+    const results: SessionPatternAnalysis[] = [];
+    for (const row of rows[0].values) {
+      const sid = row[0] as string;
+      const result = analyzeSessionPatterns(db, sid);
+      if (result) results.push(result);
+    }
+
+    if (isJson) {
+      console.log(JSON.stringify(results, null, 2));
+    } else {
+      for (const r of results) {
+        printPatternAnalysis(r);
+        console.log("\n" + "─".repeat(60) + "\n");
+      }
+
+      // Summary across sessions
+      if (results.length > 1) {
+        const patternCounts = new Map<string, number>();
+        for (const r of results) {
+          patternCounts.set(r.pattern, (patternCounts.get(r.pattern) ?? 0) + 1);
+        }
+        console.log("Pattern distribution:");
+        for (const [p, c] of [...patternCounts.entries()].sort((a, b) => b[1] - a[1])) {
+          const bar = "█".repeat(c);
+          console.log(`  ${p.padEnd(10)} ${bar} ${c}`);
+        }
+      }
+    }
+  }
+}
+
+const CATEGORY_LABELS: Record<string, string> = {
+  generation: "generation",
+  continuation: "continuation",
+  correction: "correction",
+  debugging: "debugging",
+  exploration: "exploration",
+  review: "review",
+  refactor: "refactor",
+  other: "other",
+};
+
+function formatCategoryDist(dist: Partial<Record<PromptCategory, number>>): string {
+  return Object.entries(dist)
+    .sort((a, b) => (b[1] as number) - (a[1] as number))
+    .map(([k, v]) => `${CATEGORY_LABELS[k] ?? k}(${v})`)
+    .join(" ");
+}
+
+function printPatternAnalysis(a: SessionPatternAnalysis) {
+  const patternLabels: Record<string, string> = {
+    stable: "Stable — consistent PQS throughout",
+    warmup: "Warmup — rough start, improves mid-session",
+    fatigue: "Fatigue — degrades toward end",
+    volatile: "Volatile — high PQS variance throughout",
+    recovery: "Recovery — dips but always bounces back quickly",
+    crash: "Crash — late dip with no recovery",
+    mixed: "Mixed — no clear single pattern",
+  };
+
+  console.log(`Session: ${a.sessionId}`);
+  console.log(`Turns: ${a.turnCount} | Baseline PQS: ${a.baselinePQS}`);
+  console.log(`Pattern: ${patternLabels[a.pattern] ?? a.pattern}`);
+
+  // Moving average sparkline
+  if (a.movingAverage.length > 0) {
+    const blocks = ["\u2581", "\u2582", "\u2583", "\u2584", "\u2585", "\u2586", "\u2587", "\u2588"];
+
+    const maValues = a.movingAverage.map((p) => p.ma5);
+    const maMin = Math.min(...maValues);
+    const maMax = Math.max(...maValues);
+    const maRange = maMax - maMin || 1;
+    const maSparkline = maValues
+      .map((v) => {
+        const idx = Math.min(
+          blocks.length - 1,
+          Math.floor(((v - maMin) / maRange) * (blocks.length - 1))
+        );
+        return blocks[idx];
+      })
+      .join("");
+    console.log(`MA(5):     ${maSparkline}  (${maMin}~${maMax})`);
+
+    // Context ratio sparkline (from phases → per-turn data not directly available,
+    // so we compute from DB query results stored in movingAverage indices)
+    // We use phase avgContextRatio for a summary line instead
+    if (a.phases.length > 0 && a.phases.some((p) => p.profile.avgContextRatio > 0)) {
+      const ctxValues = a.phases.map((p) => p.profile.avgContextRatio);
+      const ctxLabels = a.phases.map((p) => {
+        const pct = Math.round(p.profile.avgContextRatio * 100);
+        const warn = pct >= 80 ? " \u26a0" : "";
+        return `${p.phase}=${pct}%${warn}`;
+      });
+      console.log(`Context:   ${ctxLabels.join(" | ")}`);
+    }
+  }
+
+  // Phases with profile
+  if (a.phases.length > 0) {
+    console.log(`\nPhases:`);
+    for (const p of a.phases) {
+      const catStr = formatCategoryDist(p.profile.categoryDistribution);
+      const toolsStr = `tools avg ${p.profile.avgToolCallCount}`;
+      const idleStr = p.profile.avgIdleSeconds !== null
+        ? ` | idle avg ${p.profile.avgIdleSeconds}s`
+        : "";
+      const ctxPct = Math.round(p.profile.avgContextRatio * 100);
+      const ctxStr = ctxPct > 0 ? ` | ctx avg ${ctxPct}%${ctxPct >= 80 ? " \u26a0" : ""}` : "";
+      console.log(
+        `  ${p.phase.padEnd(5)} [turn ${p.turnRange[0]}-${p.turnRange[1]}] avg=${p.avgPQS} stddev=${p.stddev}`
+      );
+      console.log(
+        `        ${catStr} | ${toolsStr}${ctxStr}${idleStr}`
+      );
+    }
+  }
+
+  // Dips with reasons
+  if (a.dips.length > 0) {
+    console.log(`\nDips (${a.dips.length}):`);
+    for (const d of a.dips) {
+      console.log(`  turn ${d.turnIndex}: ${d.pqsBefore} -> ${d.pqsAt} (drop ${d.drop}) [${d.promptCategory}]`);
+      console.log(`    reason: ${d.reason.description}`);
+      if (d.reason.evidence.length > 0) {
+        console.log(`    evidence: ${d.reason.evidence.join("; ")}`);
+      }
+      if (d.promptSnippet) {
+        console.log(`    prompt: "${d.promptSnippet.slice(0, 80)}..."`);
+      }
+    }
+  }
+
+  // Recoveries
+  if (a.recoveries.length > 0) {
+    console.log(`\nRecoveries:`);
+    for (const r of a.recoveries) {
+      if (r.turnsToRecover !== null) {
+        console.log(
+          `  turn ${r.dipTurnIndex} (PQS ${r.dipPQS}) -> recovered at turn ${r.recoveredTurnIndex} (PQS ${r.recoveredPQS}) in ${r.turnsToRecover} turns`
+        );
+      } else {
+        console.log(
+          `  turn ${r.dipTurnIndex} (PQS ${r.dipPQS}) -> never recovered`
+        );
+      }
+    }
+  }
+
+  // Correction clusters
+  if (a.correctionClusters.length > 0) {
+    console.log(`\nCorrection clusters:`);
+    for (const c of a.correctionClusters) {
+      console.log(
+        `  turns ${c.startTurn}-${c.endTurn} (${c.turnCount} turns) | avgPQS=${c.avgPQS} | corrections=${c.totalCorrections} | errors=${c.totalToolErrors}`
+      );
+    }
+  }
+
+  // Insights
+  if (a.insights.length > 0) {
+    console.log(`\nInsights:`);
+    for (const ins of a.insights) {
+      console.log(`  * ${ins.description}`);
+      console.log(`    -> ${ins.recommendation}`);
+    }
+  }
+}
+
+async function cmdServe() {
+  const port = parseInt(getFlag("port") ?? "3000", 10);
+  const host = getFlag("host") ?? "127.0.0.1";
+
+  // Sync all projects before starting
+  const projects = await listProjects();
+  for (const p of projects) {
+    process.stderr.write(`Syncing ${p.path}...\r`);
+    await syncProject(p.path);
+  }
+  process.stderr.write("\r" + " ".repeat(60) + "\r");
+
+  await startServer({ port, host });
+
+  // Keep process alive
+  await new Promise(() => {});
 }
 
 main().catch((err) => {
