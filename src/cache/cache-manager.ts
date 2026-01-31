@@ -11,6 +11,7 @@ import {
   analyzeSession,
   type SessionAnalysis,
 } from "../analysis/session-analyzer.js";
+import { analyzeSessionPatterns } from "../analysis/session-pattern-analyzer.js";
 
 interface CacheEntry {
   sessionId: string;
@@ -270,8 +271,272 @@ export async function syncProject(
     }
   }
 
+  // Backfill cross-session analytics
+  backfillSessionPatterns(db, resolvedPath);
+  computeProjectAnalytics(db, resolvedPath);
+  computeSessionAnomalies(db, resolvedPath);
+  computeWeeklySnapshots(db, resolvedPath);
+
   await saveDb();
   return result;
+}
+
+// ─── Cross-session backfill functions ────────────────────────────────
+
+/**
+ * Fill session_pattern for sessions that don't have one yet.
+ */
+function backfillSessionPatterns(db: Database, projectPath: string): void {
+  const rows = db.exec(
+    "SELECT session_id FROM sessions WHERE project_path = ? AND session_pattern IS NULL",
+    [projectPath]
+  );
+  if (!rows[0]) return;
+
+  for (const row of rows[0].values) {
+    const sessionId = row[0] as string;
+    const result = analyzeSessionPatterns(db, sessionId);
+    if (result) {
+      db.run(
+        "UPDATE sessions SET session_pattern = ? WHERE session_id = ?",
+        [result.pattern, sessionId]
+      );
+    }
+  }
+}
+
+/**
+ * Compute project-level analytics: mean, stddev, EWMA for PQS/waste/error.
+ */
+function computeProjectAnalytics(db: Database, projectPath: string): void {
+  const rows = db.exec(
+    "SELECT avg_pqs, waste_rate, error_rate FROM sessions WHERE project_path = ? ORDER BY start_time ASC",
+    [projectPath]
+  );
+  if (!rows[0] || rows[0].values.length === 0) return;
+
+  const values = rows[0].values as [number, number, number][];
+  const n = values.length;
+
+  const pqsValues = values.map((v) => v[0] ?? 0);
+  const wasteValues = values.map((v) => v[1] ?? 0);
+  const errorValues = values.map((v) => v[2] ?? 0);
+
+  const mean = (arr: number[]) => arr.reduce((a, b) => a + b, 0) / arr.length;
+  const stddev = (arr: number[], m: number) =>
+    Math.sqrt(arr.reduce((sum, x) => sum + (x - m) ** 2, 0) / arr.length);
+
+  const pqsMean = mean(pqsValues);
+  const pqsStddev = stddev(pqsValues, pqsMean);
+  const wasteMean = mean(wasteValues);
+  const wasteStddev = stddev(wasteValues, wasteMean);
+  const errorMean = mean(errorValues);
+  const errorStddev = stddev(errorValues, errorMean);
+
+  // EWMA: α=0.3, chronological order
+  const alpha = 0.3;
+  let ewma = pqsValues[0];
+  for (let i = 1; i < pqsValues.length; i++) {
+    ewma = alpha * pqsValues[i] + (1 - alpha) * ewma;
+  }
+
+  db.run(
+    `INSERT OR REPLACE INTO project_analytics (
+      project_path, computed_at, session_count,
+      ewma_pqs, ewma_alpha,
+      pqs_mean, pqs_stddev,
+      waste_rate_mean, waste_rate_stddev,
+      error_rate_mean, error_rate_stddev
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      projectPath,
+      new Date().toISOString(),
+      n,
+      ewma,
+      alpha,
+      pqsMean,
+      pqsStddev,
+      wasteMean,
+      wasteStddev,
+      errorMean,
+      errorStddev,
+    ]
+  );
+}
+
+/**
+ * Compute z-score anomalies for each session in the project.
+ * Only activates with >= 10 sessions.
+ */
+function computeSessionAnomalies(db: Database, projectPath: string): void {
+  const analyticsRows = db.exec(
+    `SELECT session_count, pqs_mean, pqs_stddev, waste_rate_mean, waste_rate_stddev, error_rate_mean, error_rate_stddev
+     FROM project_analytics WHERE project_path = ?`,
+    [projectPath]
+  );
+  if (!analyticsRows[0] || analyticsRows[0].values.length === 0) return;
+
+  const [count, pqsMean, pqsStd, wasteMean, wasteStd, errorMean, errorStd] =
+    analyticsRows[0].values[0] as number[];
+
+  if (count < 10) return; // Need enough data for meaningful z-scores
+
+  // Clear existing anomalies for this project
+  db.run("DELETE FROM session_anomalies WHERE project_path = ?", [projectPath]);
+
+  const sessionRows = db.exec(
+    "SELECT session_id, avg_pqs, waste_rate, error_rate FROM sessions WHERE project_path = ?",
+    [projectPath]
+  );
+  if (!sessionRows[0]) return;
+
+  const THRESHOLD = 2.5;
+
+  for (const row of sessionRows[0].values) {
+    const [sessionId, avgPqs, wasteRate, errorRate] = row as [string, number, number, number];
+
+    const pqsZ = pqsStd > 0 ? ((avgPqs ?? 0) - pqsMean) / pqsStd : 0;
+    const wasteZ = wasteStd > 0 ? ((wasteRate ?? 0) - wasteMean) / wasteStd : 0;
+    const errorZ = errorStd > 0 ? ((errorRate ?? 0) - errorMean) / errorStd : 0;
+
+    // PQS: bidirectional (both too high and too low are interesting)
+    const isPqsAnomaly = Math.abs(pqsZ) >= THRESHOLD ? 1 : 0;
+    // Waste/Error: only flag high values (positive z-score)
+    const isWasteAnomaly = wasteZ >= THRESHOLD ? 1 : 0;
+    const isErrorAnomaly = errorZ >= THRESHOLD ? 1 : 0;
+    const isAnomaly = isPqsAnomaly || isWasteAnomaly || isErrorAnomaly ? 1 : 0;
+
+    db.run(
+      `INSERT OR REPLACE INTO session_anomalies (
+        session_id, project_path, is_anomaly,
+        pqs_zscore, waste_rate_zscore, error_rate_zscore,
+        is_pqs_anomaly, is_waste_anomaly, is_error_anomaly
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        sessionId,
+        projectPath,
+        isAnomaly,
+        pqsZ,
+        wasteZ,
+        errorZ,
+        isPqsAnomaly,
+        isWasteAnomaly,
+        isErrorAnomaly,
+      ]
+    );
+  }
+}
+
+/**
+ * Compute weekly snapshots from cached session data.
+ * Groups sessions by ISO week (Monday start).
+ */
+function computeWeeklySnapshots(db: Database, projectPath: string): void {
+  const rows = db.exec(
+    `SELECT session_id, start_time, avg_pqs, waste_rate, error_rate,
+            estimated_cost_usd, duration_minutes, session_pattern
+     FROM sessions WHERE project_path = ? AND start_time IS NOT NULL
+     ORDER BY start_time ASC`,
+    [projectPath]
+  );
+  if (!rows[0] || rows[0].values.length === 0) return;
+
+  // Group by ISO week (Monday start)
+  const weeks = new Map<string, {
+    weekStart: string;
+    weekEnd: string;
+    sessions: Array<{
+      avgPqs: number;
+      wasteRate: number;
+      errorRate: number;
+      costUsd: number;
+      durationMinutes: number;
+      pattern: string | null;
+    }>;
+  }>();
+
+  for (const row of rows[0].values) {
+    const [, startTime, avgPqs, wasteRate, errorRate, costUsd, duration, pattern] =
+      row as [string, string, number, number, number, number, number, string | null];
+
+    const date = new Date(startTime);
+    const monday = getMonday(date);
+    const sunday = new Date(monday);
+    sunday.setDate(sunday.getDate() + 6);
+
+    const weekKey = monday.toISOString().slice(0, 10);
+
+    if (!weeks.has(weekKey)) {
+      weeks.set(weekKey, {
+        weekStart: weekKey,
+        weekEnd: sunday.toISOString().slice(0, 10),
+        sessions: [],
+      });
+    }
+
+    weeks.get(weekKey)!.sessions.push({
+      avgPqs: avgPqs ?? 0,
+      wasteRate: wasteRate ?? 0,
+      errorRate: errorRate ?? 0,
+      costUsd: costUsd ?? 0,
+      durationMinutes: duration ?? 0,
+      pattern,
+    });
+  }
+
+  // Upsert weekly snapshots
+  for (const week of weeks.values()) {
+    const s = week.sessions;
+    const n = s.length;
+    const avgPqs = s.reduce((sum, x) => sum + x.avgPqs, 0) / n;
+    const wasteRate = s.reduce((sum, x) => sum + x.wasteRate, 0) / n;
+    const errorRate = s.reduce((sum, x) => sum + x.errorRate, 0) / n;
+    const totalCost = s.reduce((sum, x) => sum + x.costUsd, 0);
+    const totalDuration = s.reduce((sum, x) => sum + x.durationMinutes, 0);
+
+    // Pattern distribution
+    const patternCounts: Record<string, number> = {};
+    for (const sess of s) {
+      const p = sess.pattern ?? "unknown";
+      patternCounts[p] = (patternCounts[p] ?? 0) + 1;
+    }
+    const patternDist: Record<string, number> = {};
+    for (const [p, c] of Object.entries(patternCounts)) {
+      patternDist[p] = c / n;
+    }
+
+    db.run(
+      `INSERT OR REPLACE INTO weekly_snapshots (
+        project_path, week_start, week_end,
+        session_count, avg_pqs, waste_rate, error_rate,
+        total_cost_usd, total_duration_minutes, pattern_distribution
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        projectPath,
+        week.weekStart,
+        week.weekEnd,
+        n,
+        avgPqs,
+        wasteRate,
+        errorRate,
+        totalCost,
+        totalDuration,
+        JSON.stringify(patternDist),
+      ]
+    );
+  }
+}
+
+/**
+ * Get the Monday of the week containing the given date.
+ */
+function getMonday(date: Date): Date {
+  const d = new Date(date);
+  const day = d.getDay();
+  const diff = d.getDate() - day + (day === 0 ? -6 : 1);
+  d.setDate(diff);
+  d.setHours(0, 0, 0, 0);
+  return d;
 }
 
 /**
@@ -350,6 +615,9 @@ export async function getCacheStats(): Promise<{
  */
 export async function clearCache(): Promise<void> {
   const db = await getDb();
+  db.run("DELETE FROM weekly_snapshots");
+  db.run("DELETE FROM session_anomalies");
+  db.run("DELETE FROM project_analytics");
   db.run("DELETE FROM tool_uses");
   db.run("DELETE FROM turns");
   db.run("DELETE FROM sessions");

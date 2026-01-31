@@ -1,6 +1,6 @@
 import type { Database } from "sql.js";
 
-const CURRENT_SCHEMA_VERSION = 4;
+const CURRENT_SCHEMA_VERSION = 5;
 
 /**
  * Initialize database schema. Creates tables if they don't exist.
@@ -56,6 +56,7 @@ function createTables(db: Database): void {
       waste_rate REAL,
       error_rate REAL,
       analysis_json TEXT NOT NULL,
+      session_pattern TEXT,
       FOREIGN KEY (session_id) REFERENCES session_files(session_id)
     )
   `);
@@ -108,9 +109,61 @@ function createTables(db: Database): void {
     )
   `);
 
+  // Cross-session analytics tables
+  db.run(`
+    CREATE TABLE IF NOT EXISTS project_analytics (
+      project_path TEXT PRIMARY KEY,
+      computed_at TEXT NOT NULL,
+      session_count INTEGER NOT NULL,
+      ewma_pqs REAL,
+      ewma_alpha REAL DEFAULT 0.3,
+      pqs_mean REAL,
+      pqs_stddev REAL,
+      waste_rate_mean REAL,
+      waste_rate_stddev REAL,
+      error_rate_mean REAL,
+      error_rate_stddev REAL
+    )
+  `);
+
+  db.run(`
+    CREATE TABLE IF NOT EXISTS session_anomalies (
+      session_id TEXT PRIMARY KEY,
+      project_path TEXT NOT NULL,
+      is_anomaly INTEGER DEFAULT 0,
+      pqs_zscore REAL,
+      waste_rate_zscore REAL,
+      error_rate_zscore REAL,
+      is_pqs_anomaly INTEGER DEFAULT 0,
+      is_waste_anomaly INTEGER DEFAULT 0,
+      is_error_anomaly INTEGER DEFAULT 0
+    )
+  `);
+
+  db.run(`
+    CREATE TABLE IF NOT EXISTS weekly_snapshots (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      project_path TEXT NOT NULL,
+      week_start TEXT NOT NULL,
+      week_end TEXT NOT NULL,
+      session_count INTEGER,
+      avg_pqs REAL,
+      waste_rate REAL,
+      error_rate REAL,
+      total_cost_usd REAL,
+      total_duration_minutes REAL,
+      pattern_distribution TEXT,
+      UNIQUE(project_path, week_start)
+    )
+  `);
+
+  // Indexes
   db.run("CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project_path)");
   db.run("CREATE INDEX IF NOT EXISTS idx_sessions_start ON sessions(start_time)");
   db.run("CREATE INDEX IF NOT EXISTS idx_turns_session ON turns(session_id)");
   db.run("CREATE INDEX IF NOT EXISTS idx_tool_uses_session ON tool_uses(session_id)");
   db.run("CREATE INDEX IF NOT EXISTS idx_tool_uses_name ON tool_uses(tool_name)");
+  db.run("CREATE INDEX IF NOT EXISTS idx_anomalies_project ON session_anomalies(project_path)");
+  db.run("CREATE INDEX IF NOT EXISTS idx_weekly_project ON weekly_snapshots(project_path)");
+  db.run("CREATE INDEX IF NOT EXISTS idx_weekly_week ON weekly_snapshots(week_start)");
 }
