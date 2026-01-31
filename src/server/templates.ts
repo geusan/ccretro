@@ -522,7 +522,7 @@ ${wasteHtml}
 <h2>Turns</h2>
 <table>
 <thead>
-  <tr><th>#</th><th>PQS</th><th>1st</th><th>Eff</th><th>Err</th><th>Cmp</th><th>ToolErr</th><th>Corr</th><th>Prompt</th></tr>
+  <tr><th>#</th><th>PQS</th><th>1st</th><th>Eff</th><th>Err</th><th>Cmp</th><th>ToolErr</th><th>Corr</th><th>Ctx</th><th>Prompt</th></tr>
 </thead>
 <tbody>
 ${turnsRows}
@@ -531,6 +531,10 @@ ${turnsRows}
 
   const maSeries = hasMa ? `{ label: 'MA(5)', stroke: '#d29922', width: 1.5, dash: [5, 3] },` : "";
   const maPlotData = hasMa ? ", data.ma" : "";
+  const ctxSeries = hasCtx ? `{ label: 'Context %', stroke: '#f85149', width: 1, dash: [3, 3], scale: 'ctx', fill: 'rgba(248,81,73,0.05)' },` : "";
+  const ctxPlotData = hasCtx ? ", data.ctx" : "";
+  const ctxAxis = hasCtx ? `{ side: 1, stroke: '#8b949e', grid: { show: false }, label: 'Context %', scale: 'ctx' },` : "";
+  const ctxScale = hasCtx ? `ctx: { range: [0, 100] },` : "";
 
   const scripts = `
 <script>
@@ -539,22 +543,24 @@ ${turnsRows}
   if (!data.indices.length || typeof uPlot === 'undefined') return;
 
   var opts = {
-    title: "Turn-by-Turn PQS",
+    title: "Turn-by-Turn PQS & Context Usage",
     width: Math.min(document.getElementById('pqs-chart').offsetWidth, 1200),
     height: 250,
-    scales: { x: { time: false }, y: { range: [0, 100] } },
+    scales: { x: { time: false }, y: { range: [0, 100] }, ${ctxScale} },
     axes: [
       { stroke: '#8b949e', grid: { stroke: '#21262d' }, label: 'Turn' },
       { stroke: '#8b949e', grid: { stroke: '#21262d' }, label: 'PQS' },
+      ${ctxAxis}
     ],
     series: [
       { label: 'Turn' },
       { label: 'PQS', stroke: '#58a6ff', width: 2, points: { size: 4, fill: '#58a6ff' } },
       ${maSeries}
+      ${ctxSeries}
     ],
   };
 
-  var plotData = [data.indices, data.pqs${maPlotData}];
+  var plotData = [data.indices, data.pqs${maPlotData}${ctxPlotData}];
   new uPlot(opts, plotData, document.getElementById('pqs-chart'));
 })();
 <\/script>`;
