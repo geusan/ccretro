@@ -6,14 +6,12 @@ import {
   findSessionFile,
 } from "./parser/project-discovery.js";
 import { readAllRecords } from "./parser/session-reader.js";
-import { analyzeSession } from "./analysis/session-analyzer.js";
-import { buildTurns } from "./analysis/turn-builder.js";
-import { estimateCost } from "./utils/cost.js";
-import type {
-  AssistantRecord,
-  SessionRecord,
-  UserRecord,
-} from "./parser/session-types.js";
+import { analyzeSession, type SessionAnalysis } from "./analysis/session-analyzer.js";
+import { syncProject, getProjectAnalyses, getCacheStats, clearCache } from "./cache/cache-manager.js";
+import { aggregateProject, type ProjectAggregation } from "./analysis/project-aggregator.js";
+import { closeDb, getDbPath } from "./cache/db.js";
+import { stat } from "node:fs/promises";
+import type { AssistantRecord } from "./parser/session-types.js";
 
 const args = process.argv.slice(2);
 const command = args[0];
@@ -31,26 +29,42 @@ function hasFlag(name: string): boolean {
 const isJson = hasFlag("json");
 
 async function main() {
-  switch (command) {
-    case "list-projects":
-      await cmdListProjects();
-      break;
-    case "list-sessions":
-      await cmdListSessions();
-      break;
-    case "analyze":
-      await cmdAnalyze();
-      break;
-    case "help":
-    case "--help":
-    case "-h":
-    case undefined:
-      printHelp();
-      break;
-    default:
-      console.error(`Unknown command: ${command}`);
-      printHelp();
-      process.exit(1);
+  try {
+    switch (command) {
+      case "list-projects":
+        await cmdListProjects();
+        break;
+      case "list-sessions":
+        await cmdListSessions();
+        break;
+      case "analyze":
+        await cmdAnalyze();
+        break;
+      case "sync":
+        await cmdSync();
+        break;
+      case "aggregate":
+        await cmdAggregate();
+        break;
+      case "cache-status":
+        await cmdCacheStatus();
+        break;
+      case "cache-clear":
+        await cmdCacheClear();
+        break;
+      case "help":
+      case "--help":
+      case "-h":
+      case undefined:
+        printHelp();
+        break;
+      default:
+        console.error(`Unknown command: ${command}`);
+        printHelp();
+        process.exit(1);
+    }
+  } finally {
+    await closeDb();
   }
 }
 
@@ -62,11 +76,16 @@ Commands:
   list-sessions --project <path>   List sessions for a project
   analyze --session <id>           Analyze a specific session
   analyze --project <path>         Analyze recent sessions in a project
+  sync --project <path>            Sync project sessions to cache
+  aggregate --project <path>       Aggregate project-level statistics
+  cache-status                     Show cache statistics
+  cache-clear                      Clear the cache
 
 Options:
   --json         Output as JSON
   --since <date> Filter sessions from this date (ISO format)
   --limit <n>    Limit number of results
+  --no-cache     Skip cache (re-analyze from JSONL)
   --help         Show this help
 `);
 }
@@ -78,12 +97,10 @@ async function cmdListProjects() {
     const output = await Promise.all(
       projects.map(async (p) => {
         const sessions = await listSessionFiles(p.encodedName);
-        // Get date range from first/last session timestamps
         let firstDate: string | null = null;
         let lastDate: string | null = null;
 
         if (sessions.length > 0) {
-          // Quick scan: read first line of first and last session
           for (const s of [sessions[0], sessions[sessions.length - 1]]) {
             const records = await readAllRecords(s.filePath);
             const timestamps = records
@@ -130,7 +147,6 @@ async function cmdListSessions() {
 
   const sessions = await listSessionFiles(project);
 
-  // Enrich with metadata from records
   const enriched = await Promise.all(
     sessions.map(async (s) => {
       const records = await readAllRecords(s.filePath);
@@ -146,7 +162,6 @@ async function cmdListSessions() {
           ? Math.round(((end.getTime() - start.getTime()) / 60000) * 10) / 10
           : 0;
 
-      // Count messages and tokens
       let inputTokens = 0;
       let outputTokens = 0;
       let cacheRead = 0;
@@ -191,7 +206,6 @@ async function cmdListSessions() {
     })
   );
 
-  // Filter by since date
   let filtered = enriched;
   if (since) {
     const sinceDate = new Date(since);
@@ -200,14 +214,12 @@ async function cmdListSessions() {
     );
   }
 
-  // Sort by start time descending
   filtered.sort((a, b) => {
     if (!a.start) return 1;
     if (!b.start) return -1;
     return new Date(b.start).getTime() - new Date(a.start).getTime();
   });
 
-  // Apply limit
   if (limit && limit > 0) {
     filtered = filtered.slice(0, limit);
   }
@@ -232,6 +244,7 @@ async function cmdAnalyze() {
   const since = getFlag("since");
   const limitStr = getFlag("limit");
   const limit = limitStr ? parseInt(limitStr, 10) : undefined;
+  const noCache = hasFlag("no-cache");
 
   if (sessionId) {
     // Single session analysis
@@ -250,47 +263,68 @@ async function cmdAnalyze() {
       printSessionAnalysis(analysis);
     }
   } else if (project) {
-    // Multi-session analysis
-    const sessions = await listSessionFiles(project);
-    let sessionList = sessions;
+    if (!noCache) {
+      // Sync project to cache first
+      const syncResult = await syncProject(project, {
+        since,
+        onProgress: (msg) => {
+          if (!isJson) process.stderr.write(`\r${msg}`);
+        },
+      });
 
-    // Get all records to find dates
-    const analyses = [];
-    for (const s of sessionList) {
-      const records = await readAllRecords(s.filePath);
-      const timestamps = records
-        .filter((r) => "timestamp" in r && r.timestamp)
-        .map((r) => (r as { timestamp: string }).timestamp)
-        .sort();
-
-      if (since && timestamps.length > 0) {
-        const sessionStart = new Date(timestamps[0]);
-        if (sessionStart < new Date(since)) continue;
+      if (!isJson && syncResult.indexed > 0) {
+        process.stderr.write(
+          `\rSynced: ${syncResult.indexed} new, ${syncResult.cached} cached, ${syncResult.removed} removed\n`
+        );
       }
 
-      const analysis = analyzeSession(
-        records,
-        s.sessionId,
-        project
-      );
-      analyses.push(analysis);
-    }
+      // Fetch from cache
+      const analyses = await getProjectAnalyses(project, { since, limit });
 
-    // Sort by start time, limit
-    analyses.sort(
-      (a, b) =>
-        new Date(b.session.startTime).getTime() -
-        new Date(a.session.startTime).getTime()
-    );
-
-    const limited = limit ? analyses.slice(0, limit) : analyses;
-
-    if (isJson) {
-      console.log(JSON.stringify(limited, null, 2));
+      if (isJson) {
+        console.log(JSON.stringify(analyses, null, 2));
+      } else {
+        for (const a of analyses) {
+          printSessionAnalysis(a);
+          console.log("\n---\n");
+        }
+      }
     } else {
-      for (const a of limited) {
-        printSessionAnalysis(a);
-        console.log("\n---\n");
+      // No-cache mode: parse from JSONL directly (original behavior)
+      const sessions = await listSessionFiles(project);
+      const analyses: SessionAnalysis[] = [];
+
+      for (const s of sessions) {
+        const records = await readAllRecords(s.filePath);
+        const timestamps = records
+          .filter((r) => "timestamp" in r && r.timestamp)
+          .map((r) => (r as { timestamp: string }).timestamp)
+          .sort();
+
+        if (since && timestamps.length > 0) {
+          const sessionStart = new Date(timestamps[0]);
+          if (sessionStart < new Date(since)) continue;
+        }
+
+        const analysis = analyzeSession(records, s.sessionId, project);
+        analyses.push(analysis);
+      }
+
+      analyses.sort(
+        (a, b) =>
+          new Date(b.session.startTime).getTime() -
+          new Date(a.session.startTime).getTime()
+      );
+
+      const limited = limit ? analyses.slice(0, limit) : analyses;
+
+      if (isJson) {
+        console.log(JSON.stringify(limited, null, 2));
+      } else {
+        for (const a of limited) {
+          printSessionAnalysis(a);
+          console.log("\n---\n");
+        }
       }
     }
   } else {
@@ -299,7 +333,117 @@ async function cmdAnalyze() {
   }
 }
 
-function printSessionAnalysis(a: ReturnType<typeof analyzeSession>) {
+async function cmdSync() {
+  const project = getFlag("project");
+  if (!project) {
+    console.error("Error: --project <path> is required");
+    process.exit(1);
+  }
+
+  const since = getFlag("since");
+  const result = await syncProject(project, {
+    since,
+    onProgress: (msg) => process.stderr.write(`\r${msg}`),
+  });
+
+  process.stderr.write("\r");
+
+  if (isJson) {
+    console.log(JSON.stringify(result, null, 2));
+  } else {
+    console.log(`Sync complete:`);
+    console.log(`  Total: ${result.total} sessions`);
+    console.log(`  Cached (unchanged): ${result.cached}`);
+    console.log(`  Indexed (new/updated): ${result.indexed}`);
+    console.log(`  Removed (deleted): ${result.removed}`);
+    if (result.errors > 0) {
+      console.log(`  Errors: ${result.errors}`);
+    }
+  }
+}
+
+async function cmdAggregate() {
+  const project = getFlag("project");
+  if (!project) {
+    console.error("Error: --project <path> is required");
+    process.exit(1);
+  }
+
+  const since = getFlag("since");
+
+  // Sync first
+  await syncProject(project, {
+    since,
+    onProgress: (msg) => {
+      if (!isJson) process.stderr.write(`\r${msg}`);
+    },
+  });
+  if (!isJson) process.stderr.write("\r");
+
+  // Resolve project path for aggregation
+  const projects = await listProjects();
+  const projectInfo = projects.find(
+    (p) =>
+      p.path === project ||
+      p.encodedName === project ||
+      p.path.endsWith(project)
+  );
+  const resolvedPath = projectInfo?.path ?? project;
+
+  const aggregation = await aggregateProject(resolvedPath, { since });
+
+  if (!aggregation) {
+    console.error("No data found for project");
+    process.exit(1);
+  }
+
+  if (isJson) {
+    console.log(JSON.stringify(aggregation, null, 2));
+  } else {
+    printAggregation(aggregation);
+  }
+}
+
+async function cmdCacheStatus() {
+  const stats = await getCacheStats();
+  const dbPath = getDbPath();
+
+  let dbSize = 0;
+  try {
+    const s = await stat(dbPath);
+    dbSize = s.size;
+  } catch {
+    // DB doesn't exist yet
+  }
+
+  if (isJson) {
+    console.log(JSON.stringify({ ...stats, dbPath, dbSizeBytes: dbSize }, null, 2));
+  } else {
+    console.log(`Cache status:`);
+    console.log(`  DB path: ${dbPath}`);
+    console.log(`  DB size: ${(dbSize / 1024).toFixed(1)} KB`);
+    console.log(`  Sessions: ${stats.totalSessions}`);
+    console.log(`  Turns: ${stats.totalTurns}`);
+    console.log(`  Tool uses: ${stats.totalToolUses}`);
+    if (stats.projects.length > 0) {
+      console.log(`  Projects:`);
+      for (const p of stats.projects) {
+        console.log(`    ${p.path} (${p.sessionCount} sessions)`);
+      }
+    }
+  }
+}
+
+async function cmdCacheClear() {
+  await clearCache();
+  if (isJson) {
+    console.log(JSON.stringify({ cleared: true }));
+  } else {
+    console.log("Cache cleared.");
+  }
+}
+
+function printSessionAnalysis(a: SessionAnalysis) {
   console.log(`Session: ${a.session.id}`);
   console.log(`Project: ${a.session.project}`);
   console.log(`Branch: ${a.session.branch ?? "n/a"}`);
@@ -320,6 +464,53 @@ function printSessionAnalysis(a: ReturnType<typeof analyzeSession>) {
     console.log(
       `Top tools: ${a.summary.topTools.map((t) => `${t.name}(${t.count})`).join(", ")}`
     );
+  }
+}
+
+function printAggregation(a: ProjectAggregation) {
+  console.log(`\n=== Project Aggregation ===`);
+  console.log(`Project: ${a.project}`);
+  console.log(`Period: ${a.period.from} ~ ${a.period.to}`);
+  console.log(`Sessions: ${a.sessionCount}`);
+  console.log(`Total duration: ${a.totalDurationMinutes} min`);
+  console.log(`Total cost: ~$${a.totalCostUsd}`);
+  console.log(
+    `Tokens: ${a.totalTokens.input} in / ${a.totalTokens.output} out / ${a.totalTokens.cacheRead} cache read`
+  );
+  console.log(`Avg PQS: ${a.avgPQS} (trend: ${a.pqsTrend > 0 ? "+" : ""}${a.pqsTrend}/day)`);
+  console.log(
+    `Waste: ${a.totalWasteTokens} tokens (${(a.overallWasteRate * 100).toFixed(1)}%)`
+  );
+  console.log(`Error rate: ${(a.overallErrorRate * 100).toFixed(1)}%`);
+
+  if (a.topTools.length > 0) {
+    console.log(`\nTop tools:`);
+    for (const t of a.topTools) {
+      console.log(`  ${t.name}: ${t.count}`);
+    }
+  }
+
+  if (a.bestSessions.length > 0) {
+    console.log(`\nBest sessions (highest PQS):`);
+    for (const s of a.bestSessions) {
+      console.log(`  ${s.id} | PQS: ${s.avgPQS} | Waste: ${(s.wasteRate * 100).toFixed(1)}%`);
+    }
+  }
+
+  if (a.worstSessions.length > 0) {
+    console.log(`\nWorst sessions (highest waste):`);
+    for (const s of a.worstSessions) {
+      console.log(`  ${s.id} | PQS: ${s.avgPQS} | Waste: ${(s.wasteRate * 100).toFixed(1)}%`);
+    }
+  }
+
+  if (a.dailyBreakdown.length > 0) {
+    console.log(`\nDaily breakdown:`);
+    for (const d of a.dailyBreakdown) {
+      console.log(
+        `  ${d.date} | ${d.sessionCount} sessions | ${d.totalTokens} tokens | PQS: ${d.avgPQS} | $${d.costUsd}`
+      );
+    }
   }
 }
 
