@@ -1,10 +1,10 @@
 {
-  "name": "review-claude",
+  "name": "retro-claude",
   "version": "0.1.0",
   "description": "Claude Code retrospective analysis tool — analyze prompt quality, waste, and usage patterns",
   "type": "module",
   "bin": {
-    "review-claude": "dist/cli.js"
+    "retro-claude": "dist/cli.js"
   },
   "scripts": {
     "build": "tsc",
