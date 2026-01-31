@@ -4,6 +4,7 @@ import { syncProject, getProjectAnalyses, getCachedAnalysis } from "../cache/cac
 import { aggregateProject } from "../analysis/project-aggregator.js";
 import { getDb } from "../cache/db.js";
 import { analyzeSessionPatterns } from "../analysis/session-pattern-analyzer.js";
+import { getCrossSessionAnalysis } from "../analysis/cross-session-analyzer.js";
 
 function json(res: ServerResponse, data: unknown, status = 200): void {
   res.writeHead(status, {
@@ -59,6 +60,38 @@ export async function handleApiRequest(
         limit: query.limit ? parseInt(query.limit, 10) : undefined,
       });
 
+      const db = await getDb();
+
+      // Fetch anomaly flags for these sessions
+      const anomalyMap = new Map<string, { isAnomaly: boolean; pqsZ: number; wasteZ: number; errorZ: number }>();
+      const anomalyRows = db.exec(
+        `SELECT session_id, is_anomaly, pqs_zscore, waste_rate_zscore, error_rate_zscore
+         FROM session_anomalies WHERE project_path = ?`,
+        [resolvedPath]
+      );
+      if (anomalyRows[0]) {
+        for (const row of anomalyRows[0].values) {
+          anomalyMap.set(row[0] as string, {
+            isAnomaly: (row[1] as number) === 1,
+            pqsZ: row[2] as number,
+            wasteZ: row[3] as number,
+            errorZ: row[4] as number,
+          });
+        }
+      }
+
+      // Fetch pattern data
+      const patternMap = new Map<string, string>();
+      const patternRows = db.exec(
+        "SELECT session_id, session_pattern FROM sessions WHERE project_path = ? AND session_pattern IS NOT NULL",
+        [resolvedPath]
+      );
+      if (patternRows[0]) {
+        for (const row of patternRows[0].values) {
+          patternMap.set(row[0] as string, row[1] as string);
+        }
+      }
+
       const result = analyses.map((a) => ({
         sessionId: a.session.id,
         startTime: a.session.startTime,
@@ -72,6 +105,8 @@ export async function handleApiRequest(
         errorRate: a.summary.errorRate,
         estimatedCostUsd: a.tokens.estimatedCostUsd,
         totalTurns: a.summary.totalTurns,
+        sessionPattern: patternMap.get(a.session.id) ?? null,
+        isAnomaly: anomalyMap.get(a.session.id)?.isAnomaly ?? false,
       }));
 
       json(res, result);
@@ -114,6 +149,31 @@ export async function handleApiRequest(
         return;
       }
       json(res, aggregation);
+      return;
+    }
+
+    // GET /api/cross-session?project=X
+    if (pathname === "/api/cross-session") {
+      const project = query.project;
+      if (!project) {
+        json(res, { error: "project parameter required" }, 400);
+        return;
+      }
+
+      const projects = await listProjects();
+      const projectInfo = projects.find(
+        (p) => p.path === project || p.encodedName === project || p.path.endsWith(project)
+      );
+      const resolvedPath = projectInfo?.path ?? project;
+
+      await syncProject(resolvedPath, { since: query.since });
+      const db = await getDb();
+      const analysis = getCrossSessionAnalysis(db, resolvedPath);
+      if (!analysis) {
+        json(res, { error: "No cross-session data available" }, 404);
+        return;
+      }
+      json(res, analysis);
       return;
     }
 

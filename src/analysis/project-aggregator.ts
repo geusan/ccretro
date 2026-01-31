@@ -1,4 +1,5 @@
 import { getDb } from "../cache/db.js";
+import { getCrossSessionAnalysis, type CrossSessionAnalysis } from "./cross-session-analyzer.js";
 
 export interface DailyBreakdown {
   date: string;
@@ -24,6 +25,7 @@ export interface ProjectAggregation {
   worstSessions: Array<{ id: string; wasteRate: number; avgPQS: number }>;
   bestSessions: Array<{ id: string; wasteRate: number; avgPQS: number }>;
   dailyBreakdown: DailyBreakdown[];
+  crossSessionAnalytics: CrossSessionAnalysis | null;
 }
 
 /**
@@ -157,6 +159,8 @@ export async function aggregateProject(
   // PQS trend (simple linear regression on daily avg PQS)
   const pqsTrend = computePQSTrend(dailyBreakdown);
 
+  const crossSessionAnalytics = getCrossSessionAnalysis(db, projectPath);
+
   return {
     project: projectPath,
     period: {
@@ -186,6 +190,7 @@ export async function aggregateProject(
     worstSessions,
     bestSessions,
     dailyBreakdown,
+    crossSessionAnalytics,
   };
 }
 

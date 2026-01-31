@@ -17,6 +17,7 @@ import {
   type SessionPatternAnalysis,
   type PromptCategory,
 } from "./analysis/session-pattern-analyzer.js";
+import { getCrossSessionAnalysis, type CrossSessionAnalysis } from "./analysis/cross-session-analyzer.js";
 import { startServer } from "./server/http-server.js";
 
 const args = process.argv.slice(2);
@@ -61,6 +62,9 @@ async function main() {
       case "patterns":
         await cmdPatterns();
         break;
+      case "anomalies":
+        await cmdAnomalies();
+        break;
       case "serve":
         await cmdServe();
         break;
@@ -90,6 +94,7 @@ Commands:
   analyze --project <path>         Analyze recent sessions in a project
   patterns --session <id>          Analyze intra-session PQS patterns
   patterns --project <path>        Analyze patterns for recent sessions
+  anomalies --project <path>       Show anomalous sessions (z-score outliers)
   sync --project <path>            Sync project sessions to cache
   aggregate --project <path>       Aggregate project-level statistics
   serve                            Start local web dashboard
@@ -415,7 +420,9 @@ async function cmdAggregate() {
   }
 
   if (isJson) {
-    console.log(JSON.stringify(aggregation, null, 2));
+    const db = await getDb();
+    const crossSession = getCrossSessionAnalysis(db, resolvedPath);
+    console.log(JSON.stringify({ ...aggregation, crossSessionAnalytics: crossSession }, null, 2));
   } else {
     printAggregation(aggregation);
   }
@@ -527,6 +534,94 @@ function printAggregation(a: ProjectAggregation) {
       console.log(
         `  ${d.date} | ${d.sessionCount} sessions | ${d.totalTokens} tokens | PQS: ${d.avgPQS} | $${d.costUsd}`
       );
+    }
+  }
+}
+
+async function cmdAnomalies() {
+  const project = getFlag("project");
+  const since = getFlag("since");
+
+  if (!project) {
+    console.error("Error: --project <path> is required");
+    process.exit(1);
+  }
+
+  await syncProject(project, {
+    since,
+    onProgress: (msg) => {
+      if (!isJson) process.stderr.write(`\r${msg}`);
+    },
+  });
+  if (!isJson) process.stderr.write("\r" + " ".repeat(60) + "\r");
+
+  const db = await getDb();
+
+  // Resolve project path
+  const projects = await listProjects();
+  const projectInfo = projects.find(
+    (p) => p.path === project || p.encodedName === project || p.path.endsWith(project)
+  );
+  const resolvedPath = projectInfo?.path ?? project;
+
+  const analysis = getCrossSessionAnalysis(db, resolvedPath);
+  if (!analysis) {
+    console.error("No cross-session analytics available (need synced sessions)");
+    process.exit(1);
+  }
+
+  if (isJson) {
+    console.log(JSON.stringify(analysis, null, 2));
+  } else {
+    printCrossSessionAnalysis(analysis);
+  }
+}
+
+function printCrossSessionAnalysis(a: CrossSessionAnalysis) {
+  console.log(`Project: ${a.project}`);
+  console.log(`Sessions: ${a.sessionCount}`);
+  console.log(`EWMA PQS: ${a.ewma.current.toFixed(1)} (mean=${a.ewma.mean.toFixed(1)}, σ=${a.ewma.stddev.toFixed(1)})`);
+  console.log(`Waste: mean=${(a.waste.mean * 100).toFixed(1)}% σ=${(a.waste.stddev * 100).toFixed(1)}%`);
+  console.log(`Error: mean=${(a.error.mean * 100).toFixed(1)}% σ=${(a.error.stddev * 100).toFixed(1)}%`);
+
+  // Pattern distribution
+  console.log(`\nPattern distribution:`);
+  for (const [pattern, ratio] of Object.entries(a.patternDistribution).sort((a, b) => b[1] - a[1])) {
+    const bar = "█".repeat(Math.round(ratio * 20));
+    console.log(`  ${pattern.padEnd(10)} ${bar} ${(ratio * 100).toFixed(0)}%`);
+  }
+
+  // Weekly comparison
+  if (a.weeklyComparison) {
+    const wc = a.weeklyComparison;
+    console.log(`\nThis week (${wc.thisWeek.weekStart}):`);
+    console.log(`  Sessions: ${wc.thisWeek.sessionCount} | PQS: ${wc.thisWeek.avgPQS.toFixed(1)} | Waste: ${(wc.thisWeek.wasteRate * 100).toFixed(1)}%`);
+    if (wc.deltas && wc.lastWeek) {
+      console.log(`Last week (${wc.lastWeek.weekStart}):`);
+      console.log(`  Sessions: ${wc.lastWeek.sessionCount} | PQS: ${wc.lastWeek.avgPQS.toFixed(1)} | Waste: ${(wc.lastWeek.wasteRate * 100).toFixed(1)}%`);
+      const arrow = (v: number) => v > 0 ? `+${v.toFixed(1)}` : v.toFixed(1);
+      console.log(`Delta: PQS ${arrow(wc.deltas.avgPQS)} | Waste ${arrow(wc.deltas.wasteRate * 100)}% | Cost ${arrow(wc.deltas.costUsd)}$`);
+    }
+  }
+
+  // Anomalies
+  if (a.anomalies.total > 0) {
+    console.log(`\nAnomalous sessions (${a.anomalies.total}):`);
+    for (const s of a.anomalies.sessions) {
+      const severity = s.severity === "high" ? "!!" : "! ";
+      const types = s.anomalyTypes.join(",");
+      console.log(`  ${severity} ${s.sessionId.slice(0, 8)} PQS=${s.avgPQS} waste=${(s.wasteRate * 100).toFixed(1)}% [${types}] z(pqs=${s.zScores.pqs.toFixed(1)},waste=${s.zScores.waste.toFixed(1)},err=${s.zScores.error.toFixed(1)}) ${s.pattern ?? ""}`);
+    }
+  } else {
+    console.log(`\nNo anomalous sessions detected.`);
+  }
+
+  // Weekly trend
+  if (a.weeklyTrend.length > 1) {
+    console.log(`\nWeekly PQS trend:`);
+    for (const w of a.weeklyTrend) {
+      const bar = "█".repeat(Math.round(w.avgPQS / 5));
+      console.log(`  ${w.weekStart} ${bar} ${w.avgPQS.toFixed(1)} (${w.sessionCount} sessions, $${w.totalCostUsd.toFixed(2)})`);
     }
   }
 }

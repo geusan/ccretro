@@ -6,6 +6,7 @@ import { syncProject, getProjectAnalyses, getCachedAnalysis } from "../cache/cac
 import { aggregateProject } from "../analysis/project-aggregator.js";
 import { getDb } from "../cache/db.js";
 import { analyzeSessionPatterns } from "../analysis/session-pattern-analyzer.js";
+import { getCrossSessionAnalysis, type CrossSessionAnalysis } from "../analysis/cross-session-analyzer.js";
 
 export interface ServerOptions {
   port: number;
@@ -75,8 +76,31 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         since: query.since,
       });
 
+      // Get cross-session analytics
+      const db2 = await getDb();
+      const crossSession = getCrossSessionAnalysis(db2, project.path);
+
+      // Get anomaly/pattern data for session rows
+      const sessionMeta = new Map<string, { pattern: string | null; isAnomaly: boolean }>();
+      const db3 = await getDb();
+      const metaRows = db3.exec(
+        `SELECT s.session_id, s.session_pattern, COALESCE(sa.is_anomaly, 0) as is_anomaly
+         FROM sessions s
+         LEFT JOIN session_anomalies sa ON s.session_id = sa.session_id
+         WHERE s.project_path = ?`,
+        [project.path]
+      );
+      if (metaRows[0]) {
+        for (const row of metaRows[0].values) {
+          sessionMeta.set(row[0] as string, {
+            pattern: row[1] as string | null,
+            isAnomaly: (row[2] as number) === 1,
+          });
+        }
+      }
+
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-      res.end(renderProjectPage(project, analyses, aggregation));
+      res.end(renderProjectPage(project, analyses, aggregation, crossSession, sessionMeta));
       return;
     }
 

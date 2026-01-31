@@ -2,6 +2,7 @@ import type { SessionAnalysis } from "../analysis/session-analyzer.js";
 import type { SessionPatternAnalysis } from "../analysis/session-pattern-analyzer.js";
 import type { ProjectAggregation } from "../analysis/project-aggregator.js";
 import type { ProjectInfo } from "../parser/project-discovery.js";
+import type { CrossSessionAnalysis } from "../analysis/cross-session-analyzer.js";
 
 // ─── Shared Layout ────────────────────────────────────────
 
@@ -93,6 +94,17 @@ tr:hover { background: var(--surface); }
 .badge-recovery { background: #1a2a3a; color: var(--accent); }
 .badge-crash { background: #3a0a0a; color: var(--red); }
 .badge-mixed { background: #2a2a2a; color: var(--fg-muted); }
+.badge-unknown { background: #1a1a1a; color: var(--fg-muted); }
+.anomaly-row { border-left: 3px solid var(--red); }
+.metric-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 1rem;
+  text-align: center;
+}
+.metric-card .metric-value { font-size: 1.5rem; font-weight: 700; }
+.metric-card .metric-label { font-size: 0.8rem; color: var(--fg-muted); margin-top: 0.25rem; }
 .pqs-bar {
   display: inline-block;
   width: 60px;
@@ -163,6 +175,20 @@ function wasteClass(rate: number): string {
 
 function patternBadge(pattern: string): string {
   return `<span class="badge badge-${pattern}">${pattern}</span>`;
+}
+
+function patternColor(p: string): string {
+  const colors: Record<string, string> = {
+    stable: '#3fb950',
+    warmup: '#d29922',
+    fatigue: '#f85149',
+    volatile: '#bc8cff',
+    recovery: '#58a6ff',
+    crash: '#f85149',
+    mixed: '#8b949e',
+    unknown: '#484f58',
+  };
+  return colors[p] ?? '#484f58';
 }
 
 function formatDate(iso: string | null): string {
@@ -267,7 +293,9 @@ ${rows || '<tr><td colspan="6" class="empty">No projects found. Run retro-claude
 export function renderProjectPage(
   project: ProjectInfo,
   analyses: SessionAnalysis[],
-  aggregation: ProjectAggregation | null
+  aggregation: ProjectAggregation | null,
+  crossSession?: CrossSessionAnalysis | null,
+  sessionMeta?: Map<string, { pattern: string | null; isAnomaly: boolean }>
 ): string {
   const metricsHtml = aggregation
     ? `
@@ -281,7 +309,81 @@ export function renderProjectPage(
 </div>`
     : "";
 
+  const crossSessionMetricsHtml = crossSession
+    ? `
+<div class="metrics">
+  <div class="metric-card">
+    <div class="metric-value">${crossSession.ewma.current.toFixed(1)}</div>
+    <div class="metric-label">EWMA PQS</div>
+  </div>
+  <div class="metric-card">
+    <div class="metric-value">${crossSession.anomalies.total}</div>
+    <div class="metric-label">Anomalies</div>
+  </div>
+</div>`
+    : "";
+
+  const weeklyComparisonHtml = crossSession?.weeklyComparison?.deltas
+    ? `
+<h2>Weekly Comparison</h2>
+<div class="card">
+<table>
+<thead><tr><th>Metric</th><th>This Week</th><th>Last Week</th><th>Delta</th></tr></thead>
+<tbody>
+  <tr>
+    <td>PQS</td>
+    <td>${crossSession.weeklyComparison.thisWeek.avgPQS.toFixed(1)}</td>
+    <td>${crossSession.weeklyComparison.lastWeek?.avgPQS.toFixed(1) ?? "\u2014"}</td>
+    <td style="color:${crossSession.weeklyComparison.deltas.avgPQS > 0 ? 'var(--green)' : 'var(--red)'}">${crossSession.weeklyComparison.deltas.avgPQS > 0 ? '+' : ''}${crossSession.weeklyComparison.deltas.avgPQS.toFixed(1)}</td>
+  </tr>
+  <tr>
+    <td>Waste Rate</td>
+    <td>${(crossSession.weeklyComparison.thisWeek.wasteRate * 100).toFixed(1)}%</td>
+    <td>${crossSession.weeklyComparison.lastWeek ? (crossSession.weeklyComparison.lastWeek.wasteRate * 100).toFixed(1) + '%' : "\u2014"}</td>
+    <td style="color:${crossSession.weeklyComparison.deltas.wasteRate < 0 ? 'var(--green)' : 'var(--red)'}">${crossSession.weeklyComparison.deltas.wasteRate > 0 ? '+' : ''}${(crossSession.weeklyComparison.deltas.wasteRate * 100).toFixed(1)}%</td>
+  </tr>
+  <tr>
+    <td>Error Rate</td>
+    <td>${(crossSession.weeklyComparison.thisWeek.errorRate * 100).toFixed(1)}%</td>
+    <td>${crossSession.weeklyComparison.lastWeek ? (crossSession.weeklyComparison.lastWeek.errorRate * 100).toFixed(1) + '%' : "\u2014"}</td>
+    <td style="color:${crossSession.weeklyComparison.deltas.errorRate < 0 ? 'var(--green)' : 'var(--red)'}">${crossSession.weeklyComparison.deltas.errorRate > 0 ? '+' : ''}${(crossSession.weeklyComparison.deltas.errorRate * 100).toFixed(1)}%</td>
+  </tr>
+  <tr>
+    <td>Cost</td>
+    <td>${formatCost(crossSession.weeklyComparison.thisWeek.totalCostUsd)}</td>
+    <td>${crossSession.weeklyComparison.lastWeek ? formatCost(crossSession.weeklyComparison.lastWeek.totalCostUsd) : "\u2014"}</td>
+    <td style="color:${crossSession.weeklyComparison.deltas.costUsd < 0 ? 'var(--green)' : 'var(--red)'}">${crossSession.weeklyComparison.deltas.costUsd > 0 ? '+' : ''}${formatCost(Math.abs(crossSession.weeklyComparison.deltas.costUsd))}</td>
+  </tr>
+  <tr>
+    <td>Sessions</td>
+    <td>${crossSession.weeklyComparison.thisWeek.sessionCount}</td>
+    <td>${crossSession.weeklyComparison.lastWeek?.sessionCount ?? "\u2014"}</td>
+    <td>${crossSession.weeklyComparison.deltas.sessionCount > 0 ? '+' : ''}${crossSession.weeklyComparison.deltas.sessionCount}</td>
+  </tr>
+</tbody>
+</table>
+</div>`
+    : "";
+
   const dailyData = aggregation?.dailyBreakdown ?? [];
+  const patternDistributionHtml = crossSession && Object.keys(crossSession.patternDistribution).length > 0
+    ? `
+<h2>Pattern Distribution</h2>
+<div class="card">
+${Object.entries(crossSession.patternDistribution)
+  .sort((a, b) => b[1] - a[1])
+  .map(([p, ratio]) => `
+  <div style="margin:4px 0;display:flex;align-items:center;gap:8px">
+    <span style="width:80px">${patternBadge(p)}</span>
+    <div style="flex:1;background:#21262d;border-radius:3px;height:16px">
+      <div style="width:${(ratio * 100).toFixed(0)}%;background:${patternColor(p)};height:100%;border-radius:3px"></div>
+    </div>
+    <span style="width:40px;text-align:right">${(ratio * 100).toFixed(0)}%</span>
+  </div>
+`).join("")}
+</div>`
+    : "";
+
   const chartDataJson = JSON.stringify({
     dates: dailyData.map((d) => Math.floor(new Date(d.date + "T00:00:00").getTime() / 1000)),
     pqs: dailyData.map((d) => d.avgPQS),
@@ -291,7 +393,9 @@ export function renderProjectPage(
   const rows = analyses
     .map((a) => {
       const wr = a.summary.wasteRate;
-      return `<tr>
+      const meta = sessionMeta?.get(a.session.id);
+      const rowClass = meta?.isAnomaly ? ' class="anomaly-row"' : '';
+      return `<tr${rowClass}>
   <td><a href="/session/${encodeURIComponent(a.session.id)}">${esc(a.session.id.slice(0, 8))}\u2026</a></td>
   <td>${formatDate(a.session.startTime)}</td>
   <td>${a.session.durationMinutes}m</td>
@@ -301,6 +405,8 @@ export function renderProjectPage(
   <td>${(a.summary.errorRate * 100).toFixed(1)}%</td>
   <td>${a.summary.totalTurns}</td>
   <td>${formatCost(a.tokens.estimatedCostUsd)}</td>
+  <td>${meta?.pattern ? patternBadge(meta.pattern) : "\u2014"}</td>
+  <td>${meta?.isAnomaly ? '<span style="color:var(--red)">⚠</span>' : ''}</td>
 </tr>`;
     })
     .join("\n");
@@ -316,16 +422,20 @@ export function renderProjectPage(
 <a href="/" class="back-link">\u2190 Dashboard</a>
 <h1>${esc(shortPath(project.path))}</h1>
 ${metricsHtml}
+${crossSessionMetricsHtml}
+
+${weeklyComparisonHtml}
+${patternDistributionHtml}
 
 <div class="chart-container" id="daily-chart"></div>
 
 <h2>Sessions</h2>
 <table>
 <thead>
-  <tr><th>ID</th><th>Date</th><th>Duration</th><th>Branch</th><th>PQS</th><th>Waste</th><th>Errors</th><th>Turns</th><th>Cost</th></tr>
+  <tr><th>ID</th><th>Date</th><th>Duration</th><th>Branch</th><th>PQS</th><th>Waste</th><th>Errors</th><th>Turns</th><th>Cost</th><th>Pattern</th><th>Anomaly</th></tr>
 </thead>
 <tbody>
-${rows || '<tr><td colspan="9" class="empty">No sessions found.</td></tr>'}
+${rows || '<tr><td colspan="11" class="empty">No sessions found.</td></tr>'}
 </tbody>
 </table>
 
