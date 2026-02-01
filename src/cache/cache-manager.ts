@@ -14,7 +14,18 @@ import {
   type SessionAnalysis,
 } from "../analysis/session-analyzer.js";
 import { analyzeSessionPatterns } from "../analysis/session-pattern-analyzer.js";
-import { computePTQS } from "../analysis/prompt-coach.js";
+import { computePTQS, classifyPrompt } from "../analysis/prompt-coach.js";
+import { LLMClient } from "../llm/client.js";
+import {
+  evaluateTurns,
+  selectTurnsForEvaluation,
+  type LLMTurnScore,
+} from "../llm/turn-evaluator.js";
+import {
+  computeCompositeScore,
+  computeCalibration,
+  type CalibrationData,
+} from "../llm/composite-scorer.js";
 
 interface CacheEntry {
   sessionId: string;
@@ -82,8 +93,8 @@ function cacheSessionAnalysis(
       input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens,
       cache_hit_rate, estimated_cost_usd,
       total_turns, avg_pqs, total_waste_tokens, waste_rate, error_rate,
-      analysis_json
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      analysis_json, iteration_ratio
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       sessionId,
       projectPath,
@@ -105,6 +116,7 @@ function cacheSessionAnalysis(
       analysis.summary.wasteRate,
       analysis.summary.errorRate,
       JSON.stringify(analysis),
+      analysis.summary.iterationRatio,
     ]
   );
 
@@ -126,7 +138,7 @@ function cacheSessionAnalysis(
       `INSERT INTO turns (
         session_id, turn_index, timestamp, prompt_text, prompt_length,
         input_tokens, output_tokens, tool_errors, corrections,
-        pqs_total, pqs_first_attempt, pqs_token_efficiency,
+        pqs_total, pqs_first_attempt, pqs_scope_efficiency,
         pqs_error_avoidance, pqs_completion,
         tools_used, stop_reason, model,
         time_gap_seconds, tool_call_count, tool_result_size,
@@ -147,7 +159,7 @@ function cacheSessionAnalysis(
         turn.corrections,
         turn.structuralPQS.total,
         turn.structuralPQS.firstAttemptSuccess,
-        turn.structuralPQS.tokenEfficiency,
+        turn.structuralPQS.scopeEfficiency,
         turn.structuralPQS.errorAvoidance,
         turn.structuralPQS.completion,
         JSON.stringify(turn.toolsUsed),
@@ -208,7 +220,7 @@ export interface SyncResult {
  */
 export async function syncProject(
   projectPath: string,
-  options?: { since?: string; onProgress?: (msg: string) => void }
+  options?: { since?: string; onProgress?: (msg: string) => void; llm?: boolean; llmModel?: string }
 ): Promise<SyncResult> {
   const db = await getDb();
   const sessions = await listSessionFiles(projectPath);
@@ -287,6 +299,11 @@ export async function syncProject(
   computeProjectAnalytics(db, resolvedPath);
   computeSessionAnomalies(db, resolvedPath);
   computeWeeklySnapshots(db, resolvedPath);
+
+  // LLM evaluation (opt-in)
+  if (options?.llm && (await LLMClient.isAvailable())) {
+    await runLLMEvaluation(db, resolvedPath, options);
+  }
 
   await saveDb();
   return result;
@@ -633,38 +650,18 @@ export interface PlanEntry {
 }
 
 /**
- * Call Anthropic API (haiku) to generate a 1-line summary of a plan document.
- * Returns null if API key is not set or request fails.
+ * Use claude CLI (haiku) to generate a 1-line summary of a plan document.
+ * Returns null if claude CLI is not available or request fails.
  */
 async function summarizeWithHaiku(content: string): Promise<string | null> {
-  const apiKey = process.env.ANTHROPIC_API_KEY;
-  if (!apiKey) return null;
+  if (!(await LLMClient.isAvailable())) return null;
 
   try {
-    const resp = await fetch("https://api.anthropic.com/v1/messages", {
-      method: "POST",
-      headers: {
-        "x-api-key": apiKey,
-        "anthropic-version": "2023-06-01",
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({
-        model: "claude-haiku-4-20250414",
-        max_tokens: 100,
-        messages: [
-          {
-            role: "user",
-            content: `다음 계획 문서를 한국어 1줄(50자 이내)로 요약해줘. 요약만 출력해:\n\n${content.slice(0, 4000)}`,
-          },
-        ],
-      }),
-    });
-
-    if (!resp.ok) return null;
-
-    const data = await resp.json() as { content: Array<{ type: string; text: string }> };
-    const textBlock = data.content?.find((b) => b.type === "text");
-    return textBlock?.text?.trim() ?? null;
+    const client = new LLMClient({ model: "haiku" });
+    const result = await client.complete(
+      [{ role: "user", content: `다음 계획 문서를 한국어 1줄(50자 이내)로 요약해줘. 요약만 출력해:\n\n${content.slice(0, 4000)}` }]
+    );
+    return result?.text?.trim() ?? null;
   } catch {
     return null;
   }
@@ -774,6 +771,379 @@ export async function getPlans(): Promise<PlanEntry[]> {
   }));
 }
 
+// ─── LLM Evaluation Pipeline ─────────────────────────────────────────
+
+/**
+ * Run LLM evaluation for sessions that don't have LLM scores yet.
+ */
+async function runLLMEvaluation(
+  db: Database,
+  projectPath: string,
+  options: { onProgress?: (msg: string) => void; llmModel?: string }
+): Promise<void> {
+  const client = new LLMClient({ model: options.llmModel });
+
+  // Find sessions missing LLM evaluation
+  const sessionsWithoutLLM = db.exec(
+    `SELECT s.session_id, s.analysis_json
+     FROM sessions s
+     WHERE s.project_path = ?
+       AND NOT EXISTS (SELECT 1 FROM llm_evaluations le WHERE le.session_id = s.session_id)
+     ORDER BY s.start_time DESC
+     LIMIT 10`,
+    [projectPath]
+  );
+
+  if (!sessionsWithoutLLM[0]) return;
+
+  // Load calibration data if available
+  const calibration = getCalibrationData(db, projectPath);
+
+  for (const row of sessionsWithoutLLM[0].values) {
+    const [sessionId, analysisJson] = row as [string, string];
+    const analysis = JSON.parse(analysisJson) as import("../analysis/session-analyzer.js").SessionAnalysis;
+
+    options.onProgress?.(`LLM evaluating ${sessionId}...`);
+
+    // Select turns for evaluation
+    const turnsToEval = selectTurnsForEvaluation(analysis.turns);
+    if (turnsToEval.length === 0) continue;
+
+    // Run LLM evaluation
+    const evalResult = await evaluateTurns(
+      client,
+      turnsToEval,
+      analysis.turns,
+      {
+        project: analysis.session.project,
+        branch: analysis.session.branch,
+        model: analysis.session.model,
+      }
+    );
+
+    // Cache LLM scores
+    for (const score of evalResult.scores) {
+      cacheLLMEvaluation(db, sessionId, score, client["config"].model);
+    }
+
+    // Compute composite scores and update turns
+    const llmScoreMap = new Map<number, LLMTurnScore>();
+    for (const score of evalResult.scores) {
+      llmScoreMap.set(score.turnIndex, score);
+    }
+
+    for (const turn of analysis.turns) {
+      const llmScore = llmScoreMap.get(turn.index) ?? null;
+      const ptqs = computePTQS(turn.promptText);
+      const category = classifyPrompt(turn.promptText);
+
+      const composite = computeCompositeScore(
+        turn.index,
+        turn.structuralPQS.total,
+        ptqs,
+        llmScore,
+        calibration,
+        category
+      );
+
+      // Update turn in DB
+      db.run(
+        `UPDATE turns SET
+          llm_effectiveness = ?, llm_context_sufficiency = ?,
+          llm_scope_appropriateness = ?, llm_outcome_attribution = ?,
+          llm_is_correction = ?, llm_correction_target = ?,
+          llm_category = ?, llm_suggestion = ?, llm_reasoning = ?,
+          composite_pqs = ?, composite_confidence = ?
+         WHERE session_id = ? AND turn_index = ?`,
+        [
+          llmScore?.effectiveness ?? null,
+          llmScore?.contextSufficiency ?? null,
+          llmScore?.scopeAppropriateness ?? null,
+          llmScore?.outcomeAttribution ?? null,
+          llmScore?.isCorrection ? 1 : null,
+          llmScore?.correctionTarget ?? null,
+          llmScore?.category ?? null,
+          llmScore?.suggestion ?? null,
+          llmScore?.reasoning ?? null,
+          composite.compositePQS,
+          composite.confidence,
+          sessionId,
+          turn.index,
+        ]
+      );
+
+      // Enrich the analysis object with LLM data
+      turn.llmScores = llmScore;
+      turn.compositePQS = composite.compositePQS;
+      turn.compositeConfidence = composite.confidence;
+    }
+
+    // Update session avg_composite_pqs
+    const compositeScores = analysis.turns
+      .filter((t) => t.compositePQS !== undefined)
+      .map((t) => t.compositePQS!);
+    if (compositeScores.length > 0) {
+      const avgComposite = Math.round(
+        compositeScores.reduce((a, b) => a + b, 0) / compositeScores.length
+      );
+      analysis.summary.avgCompositePQS = avgComposite;
+      db.run(
+        "UPDATE sessions SET avg_composite_pqs = ?, analysis_json = ? WHERE session_id = ?",
+        [avgComposite, JSON.stringify(analysis), sessionId]
+      );
+    }
+  }
+
+  // Update calibration after all evaluations
+  updateCalibration(db, projectPath);
+}
+
+/**
+ * Cache a single LLM turn evaluation.
+ */
+function cacheLLMEvaluation(
+  db: Database,
+  sessionId: string,
+  score: LLMTurnScore,
+  model: string
+): void {
+  db.run(
+    `INSERT OR REPLACE INTO llm_evaluations (
+      session_id, turn_index, model_used, evaluated_at,
+      effectiveness, context_sufficiency, scope_appropriateness, outcome_attribution,
+      is_correction, correction_target, category, suggestion, reasoning,
+      input_tokens, output_tokens, cost_usd
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0)`,
+    [
+      sessionId,
+      score.turnIndex,
+      model,
+      new Date().toISOString(),
+      score.effectiveness,
+      score.contextSufficiency,
+      score.scopeAppropriateness,
+      score.outcomeAttribution,
+      score.isCorrection ? 1 : 0,
+      score.correctionTarget,
+      score.category,
+      score.suggestion,
+      score.reasoning,
+    ]
+  );
+}
+
+/**
+ * Get calibration data for a project.
+ */
+function getCalibrationData(db: Database, projectPath: string): CalibrationData | null {
+  const rows = db.exec(
+    "SELECT sample_size, heuristic_llm_correlation, category_biases FROM scoring_calibration WHERE project_path = ?",
+    [projectPath]
+  );
+  if (!rows[0] || rows[0].values.length === 0) return null;
+
+  const [sampleSize, correlation, biasesJson] = rows[0].values[0] as [number, number, string];
+  if (sampleSize < 30) return null;
+
+  return {
+    sampleSize,
+    heuristicLLMCorrelation: correlation,
+    categoryBiases: JSON.parse(biasesJson || "{}"),
+  };
+}
+
+/**
+ * Update calibration data from accumulated LLM evaluations.
+ */
+function updateCalibration(db: Database, projectPath: string): void {
+  const rows = db.exec(
+    `SELECT t.ptqs_total, le.effectiveness, le.category
+     FROM llm_evaluations le
+     JOIN turns t ON le.session_id = t.session_id AND le.turn_index = t.turn_index
+     JOIN sessions s ON le.session_id = s.session_id
+     WHERE s.project_path = ? AND le.effectiveness >= 0 AND t.ptqs_total IS NOT NULL`,
+    [projectPath]
+  );
+  if (!rows[0] || rows[0].values.length < 30) return;
+
+  const samples = rows[0].values.map((row) => ({
+    heuristicPTQS: row[0] as number,
+    llmEffectiveness: row[1] as number,
+    category: (row[2] as string) ?? "other",
+  }));
+
+  const calibration = computeCalibration(samples);
+  if (!calibration) return;
+
+  db.run(
+    `INSERT OR REPLACE INTO scoring_calibration (
+      project_path, computed_at, sample_size, heuristic_llm_correlation, category_biases
+    ) VALUES (?, ?, ?, ?, ?)`,
+    [
+      projectPath,
+      new Date().toISOString(),
+      calibration.sampleSize,
+      calibration.heuristicLLMCorrelation,
+      JSON.stringify(calibration.categoryBiases),
+    ]
+  );
+}
+
+/**
+ * Run LLM evaluation for a single session (for analyze --llm --session).
+ */
+export async function runSingleSessionLLM(
+  sessionId: string,
+  analysis: import("../analysis/session-analyzer.js").SessionAnalysis,
+  options?: { llmModel?: string; onProgress?: (msg: string) => void }
+): Promise<import("../analysis/session-analyzer.js").SessionAnalysis> {
+  if (!(await LLMClient.isAvailable())) return analysis;
+
+  const db = await getDb();
+  const client = new LLMClient({ model: options?.llmModel });
+
+  // Check if already evaluated
+  const existing = db.exec(
+    "SELECT COUNT(*) FROM llm_evaluations WHERE session_id = ?",
+    [sessionId]
+  );
+  const existingCount = (existing[0]?.values[0]?.[0] as number) ?? 0;
+
+  if (existingCount > 0) {
+    // Load cached LLM scores
+    return enrichAnalysisFromCache(db, analysis);
+  }
+
+  options?.onProgress?.(`LLM evaluating session ${sessionId}...`);
+
+  const turnsToEval = selectTurnsForEvaluation(analysis.turns);
+  const evalResult = await evaluateTurns(
+    client,
+    turnsToEval,
+    analysis.turns,
+    {
+      project: analysis.session.project,
+      branch: analysis.session.branch,
+      model: analysis.session.model,
+    }
+  );
+
+  // Cache scores
+  for (const score of evalResult.scores) {
+    cacheLLMEvaluation(db, sessionId, score, client["config"].model);
+  }
+
+  // Load calibration
+  const projectPath = analysis.session.project;
+  const calibration = getCalibrationData(db, projectPath);
+
+  // Build LLM score map
+  const llmScoreMap = new Map<number, LLMTurnScore>();
+  for (const score of evalResult.scores) {
+    llmScoreMap.set(score.turnIndex, score);
+  }
+
+  // Enrich analysis
+  for (const turn of analysis.turns) {
+    const llmScore = llmScoreMap.get(turn.index) ?? null;
+    const ptqs = computePTQS(turn.promptText);
+    const category = classifyPrompt(turn.promptText);
+
+    const composite = computeCompositeScore(
+      turn.index,
+      turn.structuralPQS.total,
+      ptqs,
+      llmScore,
+      calibration,
+      category
+    );
+
+    turn.llmScores = llmScore;
+    turn.compositePQS = composite.compositePQS;
+    turn.compositeConfidence = composite.confidence;
+  }
+
+  // Update session summary
+  const compositeScores = analysis.turns
+    .filter((t) => t.compositePQS !== undefined)
+    .map((t) => t.compositePQS!);
+  if (compositeScores.length > 0) {
+    analysis.summary.avgCompositePQS = Math.round(
+      compositeScores.reduce((a, b) => a + b, 0) / compositeScores.length
+    );
+  }
+
+  await saveDb();
+  return analysis;
+}
+
+/**
+ * Enrich a SessionAnalysis with cached LLM evaluation data.
+ */
+async function enrichAnalysisFromCache(
+  db: Database,
+  analysis: import("../analysis/session-analyzer.js").SessionAnalysis
+): Promise<import("../analysis/session-analyzer.js").SessionAnalysis> {
+  const rows = db.exec(
+    `SELECT turn_index, effectiveness, context_sufficiency, scope_appropriateness,
+            outcome_attribution, is_correction, correction_target, category, suggestion, reasoning
+     FROM llm_evaluations WHERE session_id = ?`,
+    [analysis.session.id]
+  );
+  if (!rows[0]) return analysis;
+
+  const calibration = getCalibrationData(db, analysis.session.project);
+  const llmScoreMap = new Map<number, LLMTurnScore>();
+
+  for (const row of rows[0].values) {
+    const [idx, eff, ctx, scope, outcome, isCorr, corrTarget, cat, sug, reason] = row as [
+      number, number, number, number, number, number, number | null, string, string | null, string
+    ];
+    llmScoreMap.set(idx, {
+      turnIndex: idx,
+      effectiveness: eff,
+      contextSufficiency: ctx,
+      scopeAppropriateness: scope,
+      outcomeAttribution: outcome,
+      isCorrection: !!isCorr,
+      correctionTarget: corrTarget ?? null,
+      category: cat,
+      suggestion: sug ?? null,
+      reasoning: reason,
+    });
+  }
+
+  for (const turn of analysis.turns) {
+    const llmScore = llmScoreMap.get(turn.index) ?? null;
+    const ptqs = computePTQS(turn.promptText);
+    const category = classifyPrompt(turn.promptText);
+
+    const composite = computeCompositeScore(
+      turn.index,
+      turn.structuralPQS.total,
+      ptqs,
+      llmScore,
+      calibration,
+      category
+    );
+
+    turn.llmScores = llmScore;
+    turn.compositePQS = composite.compositePQS;
+    turn.compositeConfidence = composite.confidence;
+  }
+
+  const compositeScores = analysis.turns
+    .filter((t) => t.compositePQS !== undefined)
+    .map((t) => t.compositePQS!);
+  if (compositeScores.length > 0) {
+    analysis.summary.avgCompositePQS = Math.round(
+      compositeScores.reduce((a, b) => a + b, 0) / compositeScores.length
+    );
+  }
+
+  return analysis;
+}
+
 /**
  * Clear the entire cache (drop and recreate tables).
  */
@@ -782,6 +1152,8 @@ export async function clearCache(): Promise<void> {
   db.run("DELETE FROM weekly_snapshots");
   db.run("DELETE FROM session_anomalies");
   db.run("DELETE FROM project_analytics");
+  db.run("DELETE FROM llm_evaluations");
+  db.run("DELETE FROM scoring_calibration");
   db.run("DELETE FROM tool_uses");
   db.run("DELETE FROM turns");
   db.run("DELETE FROM sessions");

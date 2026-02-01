@@ -1,4 +1,5 @@
 import type { SessionAnalysis, TurnAnalysis } from "./session-analyzer.js";
+import { trigramJaccard } from "../utils/text-similarity.js";
 
 // ─── Interfaces ──────────────────────────────────────────────────────
 
@@ -9,7 +10,9 @@ export type PromptIssueType =
   | "too_short"
   | "no_file_ref"
   | "no_error_msg"
-  | "ambiguous_pronoun";
+  | "ambiguous_pronoun"
+  | "first_turn_tip"
+  | "repeated_prompt";
 
 export interface PromptIssue {
   type: PromptIssueType;
@@ -73,6 +76,41 @@ export interface SessionCoachingData {
   habitPatterns: HabitPattern[];
 }
 
+// ─── Category Baselines ─────────────────────────────────────────────
+//
+// Expected structural PQS per category. Used to normalize scores so that
+// e.g. a debugging prompt scoring 55 isn't penalised the same way as a
+// generation prompt scoring 55.
+
+export interface CategoryBaseline {
+  /** Expected average structural PQS for this category */
+  expectedPQS: number;
+  /** Short description (Korean) */
+  description: string;
+}
+
+export const CATEGORY_BASELINES: Record<PromptCategory, CategoryBaseline> = {
+  generation:   { expectedPQS: 72, description: "도구 호출 많고 completion 높음" },
+  continuation: { expectedPQS: 82, description: "짧고 단순, 에러 적음" },
+  correction:   { expectedPQS: 48, description: "수정 목적이므로 firstAttempt 낮음" },
+  debugging:    { expectedPQS: 55, description: "에러/수정 빈번" },
+  exploration:  { expectedPQS: 85, description: "읽기 위주, 에러 적음" },
+  review:       { expectedPQS: 80, description: "읽기 위주" },
+  refactor:     { expectedPQS: 65, description: "복잡한 변경, 에러 가능" },
+  other:        { expectedPQS: 70, description: "기본 기준" },
+};
+
+/**
+ * Compute a normalised PQS relative to category baseline.
+ * Returns a value where 100 = meeting expectations for the category.
+ * >100 = exceeding, <100 = below.
+ */
+export function normalizePQS(structuralPQS: number, category: PromptCategory): number {
+  const baseline = CATEGORY_BASELINES[category].expectedPQS;
+  if (baseline === 0) return 100;
+  return Math.round((structuralPQS / baseline) * 100);
+}
+
 // ─── Prompt Classification (mirrors session-pattern-analyzer categories) ───
 
 interface CategoryRule {
@@ -127,7 +165,7 @@ const CATEGORY_RULES: CategoryRule[] = [
   },
 ];
 
-function classifyPrompt(text: string): PromptCategory {
+export function classifyPrompt(text: string): PromptCategory {
   const trimmed = text.trim();
   for (const rule of CATEGORY_RULES) {
     if (rule.patterns.some((p) => p.test(trimmed))) {
@@ -135,6 +173,16 @@ function classifyPrompt(text: string): PromptCategory {
     }
   }
   return "other";
+}
+
+// ─── Context-aware PTQS ──────────────────────────────────────────────
+
+export interface PTQSContext {
+  turnIndex: number;
+  previousPrompt?: string;
+  previousCategory?: PromptCategory;
+  previousToolCount?: number;
+  sessionTurnCount?: number;
 }
 
 // ─── PTQS Computation ────────────────────────────────────────────────
@@ -340,8 +388,9 @@ function computeContextProvision(text: string): { score: number; issues: PromptI
 
 /**
  * Compute Prompt Text Quality Score for a single prompt.
+ * Optional context enables conversation-aware scoring adjustments.
  */
-export function computePTQS(promptText: string): PromptTextQuality {
+export function computePTQS(promptText: string, context?: PTQSContext): PromptTextQuality {
   if (!promptText || promptText.trim().length === 0) {
     return {
       specificity: 0,
@@ -374,18 +423,64 @@ export function computePTQS(promptText: string): PromptTextQuality {
   }
 
   const spec = computeSpecificity(cleaned);
-  const clarity = computeClarity(cleaned);
-  const scope = computeScope(cleaned);
-  const context = computeContextProvision(cleaned);
+  let clarityResult = computeClarity(cleaned);
+  let scopeResult = computeScope(cleaned);
+  const contextResult = computeContextProvision(cleaned);
 
-  const issues = [...spec.issues, ...clarity.issues, ...scope.issues, ...context.issues];
-  const total = spec.score + clarity.score + scope.score + context.score;
+  let issues = [...spec.issues, ...clarityResult.issues, ...scopeResult.issues, ...contextResult.issues];
+  let specScore = spec.score;
+  let clarityScore = clarityResult.score;
+  let scopeScore = scopeResult.score;
+
+  // ─── Context-aware adjustments ──────────────────────────────────
+  if (context) {
+    const category = classifyPrompt(cleaned);
+
+    // Continuation after active work: short prompts are valid
+    if (
+      category === "continuation" &&
+      context.turnIndex > 0 &&
+      (context.previousToolCount ?? 0) >= 3
+    ) {
+      clarityScore = Math.min(30, clarityScore + 15);
+      issues = issues.filter((i) => i.type !== "too_short");
+    }
+
+    // Correction prompts: narrow scope is expected
+    if (category === "correction" && context.turnIndex > 0) {
+      scopeScore = Math.min(25, scopeScore + 10);
+    }
+
+    // First turn: add tip if no context provided
+    if (context.turnIndex === 0 && contextResult.score === 0) {
+      issues.push({
+        type: "first_turn_tip",
+        severity: "low",
+        description: "첫 턴에서는 충분한 맥락 제공이 결과에 큰 영향 — @파일, 에러 로그, 요구사항을 포함하세요",
+      });
+    }
+
+    // Repeated prompt detection
+    if (context.previousPrompt && cleaned.length >= 3 && context.previousPrompt.length >= 3) {
+      const sim = trigramJaccard(cleaned, context.previousPrompt);
+      if (sim > 0.7) {
+        specScore = Math.max(0, specScore - 5);
+        issues.push({
+          type: "repeated_prompt",
+          severity: "medium",
+          description: "직전 프롬프트와 매우 유사 — 다르게 접근하거나 추가 맥락을 포함하세요",
+        });
+      }
+    }
+  }
+
+  const total = specScore + clarityScore + scopeScore + contextResult.score;
 
   return {
-    specificity: spec.score,
-    clarity: clarity.score,
-    scope: scope.score,
-    contextProvision: context.score,
+    specificity: specScore,
+    clarity: clarityScore,
+    scope: scopeScore,
+    contextProvision: contextResult.score,
     total,
     issues,
   };
@@ -393,28 +488,6 @@ export function computePTQS(promptText: string): PromptTextQuality {
 
 // ─── Coaching Data Builder ───────────────────────────────────────────
 
-/**
- * Trigram Jaccard similarity between two strings.
- */
-function trigramJaccard(a: string, b: string): number {
-  if (a.length < 3 || b.length < 3) return 0;
-
-  const trigramsA = new Set<string>();
-  const la = a.toLowerCase();
-  for (let i = 0; i <= la.length - 3; i++) trigramsA.add(la.slice(i, i + 3));
-
-  const trigramsB = new Set<string>();
-  const lb = b.toLowerCase();
-  for (let i = 0; i <= lb.length - 3; i++) trigramsB.add(lb.slice(i, i + 3));
-
-  let intersection = 0;
-  for (const t of trigramsA) {
-    if (trigramsB.has(t)) intersection++;
-  }
-
-  const union = trigramsA.size + trigramsB.size - intersection;
-  return union > 0 ? intersection / union : 0;
-}
 
 /**
  * Pearson correlation coefficient between two arrays.

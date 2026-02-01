@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import initSqlJs, { type Database } from "sql.js";
 import { initSchema } from "./schema.js";
 
-const DB_PATH = join(homedir(), ".claude", "review-claude.db");
+const DB_PATH = join(homedir(), ".claude", "ccretro.db");
 
 let db: Database | null = null;
 

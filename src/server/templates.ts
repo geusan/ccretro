@@ -13,7 +13,7 @@ function layout(title: string, content: string, scripts = ""): string {
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${esc(title)} — retro-claude</title>
+<title>${esc(title)} — ccretro</title>
 <link rel="stylesheet" href="https://unpkg.com/uplot@1.6.31/dist/uPlot.min.css">
 <style>
 :root {
@@ -122,6 +122,9 @@ tr:hover { background: var(--surface); }
 .waste-cell { color: var(--fg-muted); }
 .waste-high { color: var(--red); }
 .waste-mid { color: var(--yellow); }
+.iter-good { color: var(--green); }
+.iter-mid { color: var(--yellow); }
+.iter-low { color: var(--red); }
 .chart-container { margin: 1rem 0; }
 .back-link { font-size: 0.85rem; margin-bottom: 1rem; display: inline-block; }
 .turn-row-even { background: rgba(22, 27, 34, 0.5); }
@@ -137,7 +140,7 @@ tr:hover { background: var(--surface); }
 </head>
 <body>
 <nav>
-  <a href="/">retro-claude</a>
+  <a href="/">ccretro</a>
   <a href="/">Dashboard</a>
   <a href="/plans">Plans</a>
 </nav>
@@ -175,6 +178,12 @@ function wasteClass(rate: number): string {
   return "waste-cell";
 }
 
+function iterClass(ratio: number): string {
+  if (ratio >= 0.9) return "iter-good";
+  if (ratio >= 0.7) return "iter-mid";
+  return "iter-low";
+}
+
 function patternBadge(pattern: string): string {
   return `<span class="badge badge-${pattern}">${pattern}</span>`;
 }
@@ -201,6 +210,222 @@ function formatDate(iso: string | null): string {
 
 function formatCost(usd: number): string {
   return `$${usd.toFixed(2)}`;
+}
+
+function renderContextEfficiency(analysis: SessionAnalysis): string {
+  const ce = analysis.contextEfficiency;
+  if (!ce) return "";
+
+  const scoreColor = ce.budgetScore >= 80 ? "var(--green)"
+    : ce.budgetScore >= 50 ? "var(--yellow)"
+    : "var(--red)";
+
+  const peakPct = (ce.peakContextRatio * 100).toFixed(0);
+  const peakBarWidth = Math.min(100, Math.round(ce.peakContextRatio * 100));
+
+  const adviceHtml = ce.advice
+    .filter(a => a.severity !== "info")
+    .map(a => {
+      const color = a.severity === "critical" ? "var(--red)" : "var(--yellow)";
+      return `<div style="color:${color};margin-top:0.3rem">${esc(a.message)}</div>`;
+    })
+    .join("");
+
+  const turnsLeft = ce.estimatedTurnsRemaining !== null && ce.compactionCount === 0
+    ? `<span style="color:var(--fg-muted);margin-left:1rem">~${ce.estimatedTurnsRemaining} turns remaining</span>`
+    : "";
+
+  return `<h2>Context Budget</h2>
+<div class="card">
+  <div style="display:flex;align-items:center;gap:1.5rem;flex-wrap:wrap">
+    <div>
+      <span style="font-size:1.3rem;font-weight:bold;color:${scoreColor}">${ce.budgetScore}</span>
+      <span style="color:var(--fg-muted)">/100</span>
+    </div>
+    <div style="flex:1;min-width:200px">
+      <div style="color:var(--fg-muted);font-size:0.85em;margin-bottom:2px">Peak context: ${peakPct}% (turn #${ce.peakTurnIndex})${turnsLeft}</div>
+      <div style="background:#21262d;border-radius:3px;height:12px;position:relative">
+        <div style="width:${peakBarWidth}%;background:${peakBarWidth >= 90 ? 'var(--red)' : peakBarWidth >= 70 ? 'var(--yellow)' : 'var(--green)'};height:100%;border-radius:3px"></div>
+      </div>
+    </div>
+    <div style="color:var(--fg-muted);font-size:0.85em">
+      ${ce.compactionCount > 0 ? `<span style="color:var(--red)">${ce.compactionCount} compaction${ce.compactionCount > 1 ? "s" : ""}</span> | ` : ""}
+      ${ce.avgContextGrowthPerTurn > 0 ? `+${ce.avgContextGrowthPerTurn.toLocaleString()} tokens/turn` : ""}
+    </div>
+  </div>
+  ${adviceHtml}
+</div>`;
+}
+
+function renderTaskSegments(analysis: SessionAnalysis): string {
+  const segs = analysis.taskSegments;
+  if (!segs || segs.length <= 1) return "";
+
+  const ts = analysis.taskSummary;
+  const rows = segs.map((seg) => {
+    const m = seg.metrics;
+    const boundary = seg.boundaryReason
+      ? `<span style="color:var(--fg-muted);font-size:0.85em">${seg.boundaryReason}</span>`
+      : "\u2014";
+    return `<tr>
+  <td>${seg.index + 1}</td>
+  <td><span style="font-size:0.85em">${esc(seg.category)}</span></td>
+  <td>${m.turnCount}</td>
+  <td class="${iterClass(m.iterationRatio)}">${(m.iterationRatio * 100).toFixed(0)}%</td>
+  <td>${pqsBar(m.avgPQS)}</td>
+  <td>${m.toolErrors}</td>
+  <td>${m.durationMinutes}m</td>
+  <td>${formatCost(m.estimatedCostUsd)}</td>
+  <td>${boundary}</td>
+  <td class="prompt-cell" title="${esc(seg.label)}">${esc(seg.label.slice(0, 50))}${seg.label.length > 50 ? "\u2026" : ""}</td>
+</tr>`;
+  }).join("\n");
+
+  return `<h2>Task Segments</h2>
+<div class="card" style="margin-bottom:0.5rem;color:var(--fg-muted);font-size:0.85em">
+  ${ts.totalTasks} tasks | Avg ${ts.avgTurnsPerTask} turns/task | Avg iteration ${(ts.avgIterationRatio * 100).toFixed(0)}%${ts.inefficientTasks > 0 ? ` | <span style="color:var(--red)">${ts.inefficientTasks} inefficient</span>` : ""}
+</div>
+<table>
+<thead><tr><th>#</th><th>Type</th><th>Turns</th><th>Iter</th><th>PQS</th><th>Errs</th><th>Time</th><th>Cost</th><th>Boundary</th><th>Prompt</th></tr></thead>
+<tbody>
+${rows}
+</tbody>
+</table>`;
+}
+
+function renderActionableFeedback(analysis: SessionAnalysis): string {
+  const fb = analysis.actionableFeedback;
+  if (!fb || fb.actions.length === 0) return "";
+
+  const categoryIcon: Record<string, string> = {
+    split_session: "✂️",
+    improve_prompt: "✍️",
+    reduce_context: "📉",
+    switch_model: "🔄",
+    avoid_retry: "🎯",
+  };
+
+  const categoryLabel: Record<string, string> = {
+    split_session: "세션 분할",
+    improve_prompt: "프롬프트 개선",
+    reduce_context: "컨텍스트 절감",
+    switch_model: "모델 전환",
+    avoid_retry: "반복 방지",
+  };
+
+  const rows = fb.actions.map((item) => {
+    const icon = categoryIcon[item.category] ?? "💡";
+    const label = categoryLabel[item.category] ?? item.category;
+    const savingsHtml = item.savingsUsd > 0
+      ? `<span style="color:var(--green);font-weight:600">~$${item.savingsUsd.toFixed(2)}</span>`
+      : "";
+    const turnsHtml = item.turnsSaved > 0
+      ? `<span style="color:var(--accent)">${item.turnsSaved}턴</span>`
+      : "";
+    const sep = savingsHtml && turnsHtml ? " / " : "";
+
+    return `<div style="display:flex;gap:12px;padding:8px 0;border-bottom:1px solid var(--border)">
+  <div style="font-size:1.2rem;width:24px;text-align:center">${icon}</div>
+  <div style="flex:1">
+    <div style="margin-bottom:2px">
+      <span style="font-weight:600;margin-right:6px">${item.priority}.</span>
+      <span style="background:var(--surface);border:1px solid var(--border);border-radius:3px;padding:1px 6px;font-size:0.8em">${esc(label)}</span>
+      ${savingsHtml || turnsHtml ? `<span style="margin-left:8px">${savingsHtml}${sep}${turnsHtml}</span>` : ""}
+    </div>
+    <div>${esc(item.action)}</div>
+    <div style="color:var(--fg-muted);font-size:0.85em;margin-top:2px">근거: ${esc(item.evidence)}</div>
+  </div>
+</div>`;
+  }).join("\n");
+
+  const savingsColor = fb.totalSavingsUsd > 1 ? "var(--green)" : "var(--fg)";
+
+  return `<h2>Action Items</h2>
+<div class="card">
+  <div style="display:flex;gap:1.5rem;margin-bottom:0.75rem;align-items:center">
+    <div>
+      <span style="font-size:1.2rem;font-weight:700;color:${savingsColor}">~$${fb.totalSavingsUsd.toFixed(2)}</span>
+      <span style="color:var(--fg-muted);font-size:0.85em"> potential savings</span>
+    </div>
+    ${fb.totalTurnsSaved > 0 ? `<div>
+      <span style="font-size:1.2rem;font-weight:700;color:var(--accent)">${fb.totalTurnsSaved}</span>
+      <span style="color:var(--fg-muted);font-size:0.85em"> turns saveable</span>
+    </div>` : ""}
+  </div>
+  ${rows}
+  <div style="margin-top:0.75rem;padding-top:0.5rem;border-top:1px solid var(--border);color:var(--fg-muted);font-size:0.9em">
+    ${esc(fb.verdict)}
+  </div>
+</div>`;
+}
+
+function renderAntiPatterns(analysis: SessionAnalysis): string {
+  const aps = analysis.waste.antiPatterns;
+  if (!aps || aps.length === 0) return "";
+
+  const severityColor = (s: string) =>
+    s === "high" ? "var(--red)" : s === "medium" ? "var(--yellow)" : "var(--fg-muted)";
+
+  const typeLabel: Record<string, string> = {
+    shotgun_debugging: "Shotgun Debugging",
+    context_stuffing: "Context Stuffing",
+    premature_session: "Premature Session",
+    blind_retry: "Blind Retry",
+    model_mismatch: "Model Mismatch",
+  };
+
+  const rows = aps.map((ap) => `<tr>
+  <td style="color:${severityColor(ap.severity)};font-weight:600">${ap.severity.toUpperCase()}</td>
+  <td><strong>${esc(typeLabel[ap.type] ?? ap.type)}</strong></td>
+  <td>${esc(ap.description)}</td>
+  <td style="color:var(--fg-muted);font-size:0.9em">${esc(ap.suggestion)}</td>
+</tr>`).join("\n");
+
+  return `<h2>Anti-patterns</h2>
+<table>
+<thead><tr><th>Severity</th><th>Type</th><th>Description</th><th>Suggestion</th></tr></thead>
+<tbody>
+${rows}
+</tbody>
+</table>`;
+}
+
+function renderCategoryBreakdown(analysis: SessionAnalysis): string {
+  const breakdown = analysis.summary.categoryBreakdown;
+  if (!breakdown || breakdown.length === 0) return "";
+
+  const rows = breakdown.map((cb) => {
+    const normColor = cb.avgNormalizedPQS >= 110 ? "var(--green)"
+      : cb.avgNormalizedPQS <= 90 ? "var(--red)"
+      : "var(--fg)";
+    const normBarWidth = Math.min(100, Math.round(cb.avgNormalizedPQS * 0.6));
+    const arrow = cb.avgNormalizedPQS >= 110 ? " ↑" : cb.avgNormalizedPQS <= 90 ? " ↓" : "";
+    return `<tr>
+  <td><strong>${esc(cb.category)}</strong></td>
+  <td>${cb.count}</td>
+  <td>${pqsBar(cb.avgPQS)}</td>
+  <td style="color:var(--fg-muted)">${cb.baseline}</td>
+  <td>
+    <div style="display:flex;align-items:center;gap:6px">
+      <div style="width:80px;background:#21262d;border-radius:3px;height:8px">
+        <div style="width:${normBarWidth}%;background:${normColor};height:100%;border-radius:3px"></div>
+      </div>
+      <span style="color:${normColor};font-weight:600">${cb.avgNormalizedPQS}%${arrow}</span>
+    </div>
+  </td>
+</tr>`;
+  }).join("\n");
+
+  return `<h2>Category Performance</h2>
+<div class="card" style="margin-bottom:0.5rem;color:var(--fg-muted);font-size:0.85em">
+  PQS normalised against category-specific baselines. 100% = meeting expectations.
+</div>
+<table>
+<thead><tr><th>Category</th><th>Turns</th><th>Avg PQS</th><th>Baseline</th><th>Normalized</th></tr></thead>
+<tbody>
+${rows}
+</tbody>
+</table>`;
 }
 
 function shortPath(path: string): string {
@@ -283,7 +508,7 @@ ${metricsHtml}
   <tr><th>Project</th><th>Sessions</th><th>Avg PQS</th><th>PQS Trend</th><th>Waste</th><th>Cost</th></tr>
 </thead>
 <tbody>
-${rows || '<tr><td colspan="6" class="empty">No projects found. Run retro-claude sync first.</td></tr>'}
+${rows || '<tr><td colspan="6" class="empty">No projects found. Run ccretro sync first.</td></tr>'}
 </tbody>
 </table>`;
 
@@ -304,6 +529,7 @@ export function renderProjectPage(
 <div class="metrics">
   <div class="metric"><div class="metric-value">${aggregation.sessionCount}</div><div class="metric-label">Sessions</div></div>
   <div class="metric"><div class="metric-value">${aggregation.avgPQS}</div><div class="metric-label">Avg PQS</div></div>
+  <div class="metric"><div class="metric-value ${iterClass(aggregation.avgIterationRatio)}">${(aggregation.avgIterationRatio * 100).toFixed(0)}%</div><div class="metric-label">Iteration</div></div>
   <div class="metric"><div class="metric-value">${(aggregation.overallWasteRate * 100).toFixed(1)}%</div><div class="metric-label">Waste Rate</div></div>
   <div class="metric"><div class="metric-value">${(aggregation.overallErrorRate * 100).toFixed(1)}%</div><div class="metric-label">Error Rate</div></div>
   <div class="metric"><div class="metric-value">${aggregation.totalDurationMinutes.toFixed(0)}m</div><div class="metric-label">Total Duration</div></div>
@@ -403,6 +629,7 @@ ${Object.entries(crossSession.patternDistribution)
   <td>${a.session.durationMinutes}m</td>
   <td>${a.session.branch ?? "\u2014"}</td>
   <td>${pqsBar(a.summary.avgPQS)}</td>
+  <td class="${iterClass(a.summary.iterationRatio)}">${(a.summary.iterationRatio * 100).toFixed(0)}%</td>
   <td class="${wasteClass(wr)}">${(wr * 100).toFixed(1)}%</td>
   <td>${(a.summary.errorRate * 100).toFixed(1)}%</td>
   <td>${a.summary.totalTurns}</td>
@@ -434,10 +661,10 @@ ${patternDistributionHtml}
 <h2>Sessions</h2>
 <table>
 <thead>
-  <tr><th>ID</th><th>Date</th><th>Duration</th><th>Branch</th><th>PQS</th><th>Waste</th><th>Errors</th><th>Turns</th><th>Cost</th><th>Pattern</th><th>Anomaly</th></tr>
+  <tr><th>ID</th><th>Date</th><th>Duration</th><th>Branch</th><th>PQS</th><th>Iter</th><th>Waste</th><th>Errors</th><th>Turns</th><th>Cost</th><th>Pattern</th><th>Anomaly</th></tr>
 </thead>
 <tbody>
-${rows || '<tr><td colspan="11" class="empty">No sessions found.</td></tr>'}
+${rows || '<tr><td colspan="12" class="empty">No sessions found.</td></tr>'}
 </tbody>
 </table>
 
@@ -487,7 +714,9 @@ export function renderSessionPage(
   const metricsHtml = `
 <div class="metrics">
   <div class="metric"><div class="metric-value">${sm.avgPQS}</div><div class="metric-label">Avg PQS</div></div>
+  <div class="metric"><div class="metric-value" style="color:${sm.avgNormalizedPQS >= 110 ? 'var(--green)' : sm.avgNormalizedPQS <= 90 ? 'var(--red)' : 'var(--fg)'}">${sm.avgNormalizedPQS}%</div><div class="metric-label">Normalized PQS</div></div>
   <div class="metric"><div class="metric-value">${sm.totalTurns}</div><div class="metric-label">Turns</div></div>
+  <div class="metric"><div class="metric-value ${iterClass(sm.iterationRatio)}">${(sm.iterationRatio * 100).toFixed(0)}%</div><div class="metric-label">Iteration</div></div>
   <div class="metric"><div class="metric-value">${s.durationMinutes}m</div><div class="metric-label">Duration</div></div>
   <div class="metric"><div class="metric-value">${(sm.wasteRate * 100).toFixed(1)}%</div><div class="metric-label">Waste Rate</div></div>
   <div class="metric"><div class="metric-value">${(sm.errorRate * 100).toFixed(1)}%</div><div class="metric-label">Error Rate</div></div>
@@ -538,11 +767,16 @@ export function renderSessionPage(
       const prompt = turn.promptText
         ? esc(turn.promptText.slice(0, 80)) + (turn.promptText.length > 80 ? "\u2026" : "")
         : "\u2014";
+      const normColor = turn.normalizedPQS >= 110 ? "var(--green)"
+        : turn.normalizedPQS <= 90 ? "var(--red)"
+        : "var(--fg-muted)";
       return `<tr class="${i % 2 === 0 ? "turn-row-even" : ""}">
   <td>${turn.index}</td>
+  <td><span style="font-size:0.85em;color:var(--fg-muted)">${esc(turn.category)}</span></td>
   <td>${pqsBar(turn.structuralPQS.total)}</td>
+  <td style="color:${normColor}">${turn.normalizedPQS}%</td>
   <td>${turn.structuralPQS.firstAttemptSuccess}</td>
-  <td>${turn.structuralPQS.tokenEfficiency}</td>
+  <td>${turn.structuralPQS.scopeEfficiency}</td>
   <td>${turn.structuralPQS.errorAvoidance}</td>
   <td>${turn.structuralPQS.completion}</td>
   <td>${turn.toolErrors}</td>
@@ -628,13 +862,18 @@ ${patternHtml}
 <div class="chart-container" id="pqs-chart"></div>
 
 ${phasesHtml}
+${renderContextEfficiency(analysis)}
+${renderCategoryBreakdown(analysis)}
+${renderActionableFeedback(analysis)}
+${renderAntiPatterns(analysis)}
 ${dipsHtml}
 ${wasteHtml}
+${renderTaskSegments(analysis)}
 
 <h2>Turns</h2>
 <table>
 <thead>
-  <tr><th>#</th><th>PQS</th><th>1st</th><th>Eff</th><th>Err</th><th>Cmp</th><th>ToolErr</th><th>Corr</th><th>Ctx</th><th>Prompt</th></tr>
+  <tr><th>#</th><th>Cat</th><th>PQS</th><th>Norm</th><th>1st</th><th>Eff</th><th>Err</th><th>Cmp</th><th>ToolErr</th><th>Corr</th><th>Ctx</th><th>Prompt</th></tr>
 </thead>
 <tbody>
 ${turnsRows}

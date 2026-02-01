@@ -19,7 +19,7 @@ export interface TurnPQS {
   turnIndex: number;
   total: number;
   firstAttempt: number;
-  tokenEfficiency: number;
+  scopeEfficiency: number;
   errorAvoidance: number;
   completion: number;
   toolErrors: number;
@@ -62,7 +62,7 @@ export interface PQSDip {
 }
 
 export interface DipCause {
-  component: "firstAttempt" | "tokenEfficiency" | "errorAvoidance" | "completion";
+  component: "firstAttempt" | "scopeEfficiency" | "errorAvoidance" | "completion";
   valueBefore: number;
   valueAt: number;
   delta: number;
@@ -252,7 +252,7 @@ export function analyzeSessionPatterns(
 
 function loadTurnPQS(db: Database, sessionId: string): TurnPQS[] {
   const rows = db.exec(
-    `SELECT turn_index, pqs_total, pqs_first_attempt, pqs_token_efficiency,
+    `SELECT turn_index, pqs_total, pqs_first_attempt, pqs_scope_efficiency,
             pqs_error_avoidance, pqs_completion, tool_errors, corrections, prompt_text,
             time_gap_seconds, tool_call_count, tool_result_size,
             thinking_used, text_block_count, api_errors,
@@ -270,7 +270,7 @@ function loadTurnPQS(db: Database, sessionId: string): TurnPQS[] {
     turnIndex: r[0] as number,
     total: r[1] as number,
     firstAttempt: r[2] as number,
-    tokenEfficiency: r[3] as number,
+    scopeEfficiency: r[3] as number,
     errorAvoidance: r[4] as number,
     completion: r[5] as number,
     toolErrors: r[6] as number,
@@ -311,7 +311,7 @@ function detectDips(turns: TurnPQS[]): PQSDip[] {
       const causes: DipCause[] = [];
       const components = [
         { key: "firstAttempt" as const, before: prev.firstAttempt, at: curr.firstAttempt },
-        { key: "tokenEfficiency" as const, before: prev.tokenEfficiency, at: curr.tokenEfficiency },
+        { key: "scopeEfficiency" as const, before: prev.scopeEfficiency, at: curr.scopeEfficiency },
         { key: "errorAvoidance" as const, before: prev.errorAvoidance, at: curr.errorAvoidance },
         { key: "completion" as const, before: prev.completion, at: curr.completion },
       ];
@@ -406,9 +406,9 @@ function inferDipReason(
   }
 
   // Check for large scope (token efficiency drop + many tool calls)
-  const hasEffDrop = causes.some((c) => c.component === "tokenEfficiency" && c.delta >= 15);
+  const hasEffDrop = causes.some((c) => c.component === "scopeEfficiency" && c.delta >= 15);
   if (hasEffDrop && turn.toolCallCount >= 3) {
-    evidence.push(`${turn.toolCallCount} tool calls, token_efficiency dropped`);
+    evidence.push(`${turn.toolCallCount} tool calls, scope_efficiency dropped`);
     if (turn.promptText) evidence.push(`prompt ${turn.promptText.length} chars`);
     return {
       primary: "large_scope_request",
@@ -429,7 +429,7 @@ function inferDipReason(
 
   // Token efficiency drop without many tools = large response
   if (hasEffDrop) {
-    evidence.push("token_efficiency dropped to 0");
+    evidence.push("scope_efficiency dropped to 0");
     return {
       primary: "large_response",
       description: "평균보다 큰 응답 생성 (토큰 효율 저하)",

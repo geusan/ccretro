@@ -7,10 +7,11 @@ import {
 } from "./parser/project-discovery.js";
 import { readAllRecords } from "./parser/session-reader.js";
 import { analyzeSession, type SessionAnalysis } from "./analysis/session-analyzer.js";
-import { syncProject, getProjectAnalyses, getCacheStats, clearCache, syncPlans } from "./cache/cache-manager.js";
+import { syncProject, getProjectAnalyses, getCacheStats, clearCache, syncPlans, runSingleSessionLLM } from "./cache/cache-manager.js";
+import { LLMClient } from "./llm/client.js";
 import { aggregateProject, type ProjectAggregation } from "./analysis/project-aggregator.js";
 import { closeDb, getDb, getDbPath } from "./cache/db.js";
-import { stat } from "node:fs/promises";
+import { stat, readFile, writeFile, open } from "node:fs/promises";
 import type { AssistantRecord } from "./parser/session-types.js";
 import {
   analyzeSessionPatterns,
@@ -19,7 +20,21 @@ import {
 } from "./analysis/session-pattern-analyzer.js";
 import { getCrossSessionAnalysis, type CrossSessionAnalysis } from "./analysis/cross-session-analyzer.js";
 import { startServer } from "./server/http-server.js";
-import { buildCoachingData, type SessionCoachingData } from "./analysis/prompt-coach.js";
+import { buildCoachingData, computePTQS, classifyPrompt, type SessionCoachingData, type PTQSContext } from "./analysis/prompt-coach.js";
+import { injectCoaching } from "./analysis/coaching-injector.js";
+import { detectRepeatedPatterns, generateRecommendations, type CommandRecommendation } from "./analysis/prompt-recommender.js";
+import { buildCorrectionSignals, buildCorrectionChains } from "./analysis/correction-chain.js";
+import {
+  buildCorrectionContexts,
+  buildCorrectionCauseSystemPrompt,
+  buildCorrectionCauseUserPrompt,
+  parseCorrectionCauseResponse,
+  type DetailLevel,
+} from "./analysis/correction-cause.js";
+import { buildTurns } from "./analysis/turn-builder.js";
+import { join, dirname } from "node:path";
+import { homedir } from "node:os";
+import { fileURLToPath } from "node:url";
 
 const args = process.argv.slice(2);
 const command = args[0];
@@ -69,8 +84,26 @@ async function main() {
       case "coach":
         await cmdCoach();
         break;
+      case "inject":
+        await cmdInject();
+        break;
       case "serve":
         await cmdServe();
+        break;
+      case "setup":
+        await cmdSetup();
+        break;
+      case "recommend":
+        await cmdRecommend();
+        break;
+      case "hook":
+        await cmdHook();
+        break;
+      case "install-hook":
+        await cmdInstallHook();
+        break;
+      case "correction-causes":
+        await cmdCorrectionCauses();
         break;
       case "help":
       case "--help":
@@ -89,9 +122,10 @@ async function main() {
 }
 
 function printHelp() {
-  console.log(`retro-claude — Claude Code retrospective analysis tool
+  console.log(`ccretro — Claude Code retrospective analysis tool
 
 Commands:
+  setup                            Install slash commands into Claude Code
   list-projects                    List all Claude Code projects
   list-sessions --project <path>   List sessions for a project
   analyze --session <id>           Analyze a specific session
@@ -101,21 +135,65 @@ Commands:
   anomalies --project <path>       Show anomalous sessions (z-score outliers)
   coach --session <id>             Analyze prompt quality and get coaching data
   coach --project <path>           Coach recent sessions
+  inject --project <path>          Generate coaching.md and add CLAUDE.md reference
   sync --project <path>            Sync project sessions to cache
   aggregate --project <path>       Aggregate project-level statistics
   serve                            Start local web dashboard
+  recommend --project <path>       Detect repeated prompts & suggest slash commands
+  correction-causes --session <id> Analyze WHY corrections occurred (requires model)
+  hook                             Claude Code hook handler (UserPromptSubmit)
+  install-hook                     Install/uninstall hook in Claude settings
   cache-status                     Show cache statistics
   cache-clear                      Clear the cache
 
 Options:
-  --json         Output as JSON
-  --since <date> Filter sessions from this date (ISO format)
-  --limit <n>    Limit number of results
-  --no-cache     Skip cache (re-analyze from JSONL)
-  --port <n>     Port for serve command (default: 3000)
-  --host <addr>  Host for serve command (default: 127.0.0.1)
-  --help         Show this help
+  --json           Output as JSON
+  --since <date>   Filter sessions from this date (ISO format)
+  --limit <n>      Limit number of results
+  --no-cache       Skip cache (re-analyze from JSONL)
+  --llm            Enable LLM-augmented scoring (uses local claude CLI)
+  --llm-model <m>  Model for LLM scoring (default: haiku)
+  --detail <level> Detail level: summary|detailed (correction-causes, default: summary)
+  --dry-run        Print output without writing files (inject)
+  --generate       Auto-create .claude/commands/*.md files (recommend)
+  --threshold <n>  PTQS threshold for hook blocking (default: 30)
+  --quiet          Suppress systemMessage output (hook)
+  --uninstall      Remove hook from settings (install-hook)
+  --port <n>       Port for serve command (default: 3000)
+  --host <addr>    Host for serve command (default: 127.0.0.1)
+  --help           Show this help
 `);
+}
+
+async function cmdSetup() {
+  const { mkdirSync, copyFileSync, readdirSync, existsSync } = await import("node:fs");
+  const __dirname = dirname(fileURLToPath(import.meta.url));
+  const commandsDir = join(__dirname, "..", "commands");
+  const targetDir = join(homedir(), ".claude", "commands");
+
+  if (!existsSync(commandsDir)) {
+    console.error("commands directory not found. Reinstall ccretro.");
+    process.exit(1);
+  }
+
+  const files = readdirSync(commandsDir).filter((f) => f.endsWith(".md"));
+  if (files.length === 0) {
+    console.error("No command files found.");
+    process.exit(1);
+  }
+
+  mkdirSync(targetDir, { recursive: true });
+
+  for (const file of files) {
+    copyFileSync(join(commandsDir, file), join(targetDir, file));
+  }
+
+  console.log(`Installed ${files.length} slash commands → ${targetDir}`);
+  for (const file of files) {
+    const name = file.replace(/\.md$/, "");
+    console.log(`  /${name}`);
+  }
+  console.log(`\nOpen Claude Code and type /retro to get started.`);
 }
 
 async function cmdListProjects() {
@@ -274,6 +352,9 @@ async function cmdAnalyze() {
   const limit = limitStr ? parseInt(limitStr, 10) : undefined;
   const noCache = hasFlag("no-cache");
 
+  const useLLM = hasFlag("llm");
+  const llmModel = getFlag("llm-model");
+
   if (sessionId) {
     // Single session analysis
     const found = await findSessionFile(sessionId);
@@ -283,7 +364,22 @@ async function cmdAnalyze() {
     }
 
     const records = await readAllRecords(found.filePath);
-    const analysis = analyzeSession(records, sessionId, found.project.path);
+    let analysis = analyzeSession(records, sessionId, found.project.path);
+
+    // LLM evaluation (opt-in)
+    if (useLLM) {
+      if (!(await LLMClient.isAvailable())) {
+        console.error("Warning: claude CLI not found. Skipping LLM evaluation.");
+      } else {
+        analysis = await runSingleSessionLLM(sessionId, analysis, {
+          llmModel,
+          onProgress: (msg) => {
+            if (!isJson) process.stderr.write(`\r${msg}`);
+          },
+        });
+        if (!isJson) process.stderr.write("\r");
+      }
+    }
 
     if (isJson) {
       console.log(JSON.stringify(analysis, null, 2));
@@ -295,6 +391,8 @@ async function cmdAnalyze() {
       // Sync project to cache first
       const syncResult = await syncProject(project, {
         since,
+        llm: useLLM,
+        llmModel,
         onProgress: (msg) => {
           if (!isJson) process.stderr.write(`\r${msg}`);
         },
@@ -483,7 +581,13 @@ function printSessionAnalysis(a: SessionAnalysis) {
     `Tokens: ${a.tokens.input} in / ${a.tokens.output} out / cache hit: ${(a.tokens.cacheHitRate * 100).toFixed(1)}%`
   );
   console.log(`Cost: ~$${a.tokens.estimatedCostUsd}`);
-  console.log(`Turns: ${a.summary.totalTurns} | Avg PQS: ${a.summary.avgPQS}`);
+  const iterPct = (a.summary.iterationRatio * 100).toFixed(0);
+  const normPqs = a.summary.avgNormalizedPQS;
+  const normLabel = normPqs >= 110 ? `${normPqs}% ↑` : normPqs <= 90 ? `${normPqs}% ↓` : `${normPqs}%`;
+  const pqsLine = a.summary.avgCompositePQS !== undefined
+    ? `Turns: ${a.summary.totalTurns} | Avg PQS: ${a.summary.avgPQS} (norm: ${normLabel}) | Composite PQS: ${a.summary.avgCompositePQS} | Iteration: ${iterPct}%`
+    : `Turns: ${a.summary.totalTurns} | Avg PQS: ${a.summary.avgPQS} (norm: ${normLabel}) | Iteration: ${iterPct}%`;
+  console.log(pqsLine);
   console.log(
     `Waste: ${a.summary.totalWasteTokens} tokens (${(a.summary.wasteRate * 100).toFixed(1)}%)`
   );
@@ -494,6 +598,81 @@ function printSessionAnalysis(a: SessionAnalysis) {
     console.log(
       `Top tools: ${a.summary.topTools.map((t) => `${t.name}(${t.count})`).join(", ")}`
     );
+  }
+
+  // Context efficiency
+  if (a.contextEfficiency) {
+    const ce = a.contextEfficiency;
+    const parts = [`Context: budget ${ce.budgetScore}/100`];
+    parts.push(`peak ${(ce.peakContextRatio * 100).toFixed(0)}%`);
+    if (ce.compactionCount > 0) {
+      parts.push(`compactions: ${ce.compactionCount}`);
+    }
+    if (ce.estimatedTurnsRemaining !== null && ce.compactionCount === 0) {
+      parts.push(`~${ce.estimatedTurnsRemaining} turns left`);
+    }
+    console.log(parts.join(" | "));
+    for (const adv of ce.advice) {
+      if (adv.severity !== "info") {
+        const marker = adv.severity === "critical" ? "!!" : "!";
+        console.log(`  ${marker} ${adv.message}`);
+      }
+    }
+  }
+
+  // Task segments
+  if (a.taskSegments && a.taskSegments.length > 0) {
+    const ts = a.taskSummary;
+    console.log(
+      `\nTasks: ${ts.totalTasks} | Avg turns/task: ${ts.avgTurnsPerTask} | Avg iteration: ${(ts.avgIterationRatio * 100).toFixed(0)}%` +
+      (ts.inefficientTasks > 0 ? ` | Inefficient: ${ts.inefficientTasks}` : "")
+    );
+    for (const seg of a.taskSegments) {
+      const m = seg.metrics;
+      const iterPctSeg = (m.iterationRatio * 100).toFixed(0);
+      const boundary = seg.boundaryReason ? ` [${seg.boundaryReason}]` : "";
+      const flag = m.iterationRatio < 0.7 ? " ⚠" : "";
+      console.log(
+        `  #${seg.index + 1} ${seg.category.padEnd(12)} ${m.turnCount}t ${iterPctSeg}% iter  PQS:${m.avgPQS}  ~$${m.estimatedCostUsd}${boundary}${flag}`
+      );
+    }
+  }
+
+  // Anti-patterns
+  if (a.waste.antiPatterns && a.waste.antiPatterns.length > 0) {
+    console.log(`\nAnti-patterns (${a.waste.antiPatterns.length}):`);
+    for (const ap of a.waste.antiPatterns) {
+      const marker = ap.severity === "high" ? "!!" : ap.severity === "medium" ? "! " : "  ";
+      console.log(`  ${marker} [${ap.type}] ${ap.description}`);
+      console.log(`     → ${ap.suggestion}`);
+    }
+  }
+
+  // Category breakdown
+  if (a.summary.categoryBreakdown && a.summary.categoryBreakdown.length > 0) {
+    console.log(`\nCategory PQS (norm = actual vs baseline):`);
+    for (const cb of a.summary.categoryBreakdown) {
+      const arrow = cb.avgNormalizedPQS >= 110 ? " ↑" : cb.avgNormalizedPQS <= 90 ? " ↓" : "";
+      console.log(
+        `  ${cb.category.padEnd(12)} ${cb.count}t  PQS:${cb.avgPQS} / base:${cb.baseline}  norm:${cb.avgNormalizedPQS}%${arrow}`
+      );
+    }
+  }
+
+  // Actionable feedback
+  if (a.actionableFeedback && a.actionableFeedback.actions.length > 0) {
+    const fb = a.actionableFeedback;
+    console.log(`\n💡 Action Items (potential savings: ~$${fb.totalSavingsUsd} / ${fb.totalTurnsSaved} turns):`);
+    for (const item of fb.actions) {
+      const badge = item.category === "split_session" ? "세션분할"
+        : item.category === "improve_prompt" ? "프롬프트"
+        : item.category === "reduce_context" ? "컨텍스트"
+        : item.category === "switch_model" ? "모델전환"
+        : "반복방지";
+      console.log(`  ${item.priority}. [${badge}] ${item.action}`);
+      console.log(`     근거: ${item.evidence}`);
+    }
+    console.log(`\n${fb.verdict}`);
   }
 }
 
@@ -508,6 +687,7 @@ function printAggregation(a: ProjectAggregation) {
     `Tokens: ${a.totalTokens.input} in / ${a.totalTokens.output} out / ${a.totalTokens.cacheRead} cache read`
   );
   console.log(`Avg PQS: ${a.avgPQS} (trend: ${a.pqsTrend > 0 ? "+" : ""}${a.pqsTrend}/day)`);
+  console.log(`Iteration ratio: ${(a.avgIterationRatio * 100).toFixed(0)}%`);
   console.log(
     `Waste: ${a.totalWasteTokens} tokens (${(a.overallWasteRate * 100).toFixed(1)}%)`
   );
@@ -964,6 +1144,68 @@ function printCoachingReport(c: SessionCoachingData) {
   }
 }
 
+async function cmdInject() {
+  const project = getFlag("project");
+  const since = getFlag("since");
+  const limitStr = getFlag("limit");
+  const limit = limitStr ? parseInt(limitStr, 10) : 20;
+  const dryRun = hasFlag("dry-run");
+
+  if (!project) {
+    console.error("Error: --project <path> is required");
+    process.exit(1);
+  }
+
+  // Sync project
+  await syncProject(project, {
+    since,
+    onProgress: (msg) => {
+      if (!isJson) process.stderr.write(`\r${msg}`);
+    },
+  });
+  if (!isJson) process.stderr.write("\r" + " ".repeat(60) + "\r");
+
+  // Get analyses
+  const analyses = await getProjectAnalyses(project, { since, limit });
+  if (analyses.length === 0) {
+    console.error("No sessions found for project");
+    process.exit(1);
+  }
+
+  // Build coaching data
+  const coachings = analyses.map((a) => buildCoachingData(a));
+
+  // Get cross-session analytics
+  const projects = await listProjects();
+  const projectInfo = projects.find(
+    (p) => p.path === project || p.encodedName === project || p.path.endsWith(project)
+  );
+  const resolvedPath = projectInfo?.path ?? project;
+
+  const db = await getDb();
+  const crossSession = getCrossSessionAnalysis(db, resolvedPath);
+
+  // Inject
+  const result = await injectCoaching(
+    { analyses, coachings, crossSession, projectPath: resolvedPath },
+    { dryRun }
+  );
+
+  if (isJson) {
+    console.log(JSON.stringify(result, null, 2));
+  } else if (!dryRun) {
+    console.log(`Coaching file written: ${result.coachingFilePath}`);
+    console.log(`Sessions analyzed: ${result.stats.sessionsAnalyzed}`);
+    console.log(`Avg PQS: ${result.stats.avgPQS} | Avg PTQS: ${result.stats.avgPTQS}`);
+    console.log(`Waste rate: ${(result.stats.wasteRate * 100).toFixed(1)}%`);
+    if (result.referenceAdded && result.claudeMdPath) {
+      console.log(`CLAUDE.md reference added: ${result.claudeMdPath}`);
+    } else if (result.claudeMdPath) {
+      console.log(`CLAUDE.md already has reference: ${result.claudeMdPath}`);
+    }
+  }
+}
+
 async function cmdServe() {
   const port = parseInt(getFlag("port") ?? "3000", 10);
   const host = getFlag("host") ?? "127.0.0.1";
@@ -992,6 +1234,426 @@ async function cmdServe() {
 
   // Keep process alive
   await new Promise(() => {});
+}
+
+// ─── Recommend support ──────────────────────────────────────────────
+
+async function cmdRecommend() {
+  const project = getFlag("project");
+  const generate = hasFlag("generate");
+  const since = getFlag("since");
+
+  if (!project) {
+    console.error("Error: --project <path> is required");
+    process.exit(1);
+  }
+
+  // Sync first
+  await syncProject(project, {
+    since,
+    onProgress: (msg) => {
+      if (!isJson) process.stderr.write(`\r${msg}`);
+    },
+  });
+  if (!isJson) process.stderr.write("\r" + " ".repeat(60) + "\r");
+
+  // Resolve project path
+  const projects = await listProjects();
+  const projectInfo = projects.find(
+    (p) => p.path === project || p.encodedName === project || p.path.endsWith(project)
+  );
+  const resolvedPath = projectInfo?.path ?? project;
+
+  const db = await getDb();
+  const clusters = detectRepeatedPatterns(db, resolvedPath);
+  const recommendations = generateRecommendations(clusters);
+
+  if (recommendations.length === 0) {
+    if (isJson) {
+      console.log(JSON.stringify([]));
+    } else {
+      console.log("No repeated patterns detected (need 3+ sessions with similar prompts).");
+    }
+    return;
+  }
+
+  if (isJson) {
+    console.log(JSON.stringify(recommendations.map((r) => ({
+      name: r.suggestedName,
+      description: r.description,
+      confidence: r.confidence,
+      sessionCount: r.cluster.sessionCount,
+      totalCount: r.cluster.totalCount,
+      avgPQS: r.cluster.avgPQS,
+      avgPTQS: r.cluster.avgPTQS,
+      representative: r.cluster.representative,
+      category: r.cluster.category,
+    })), null, 2));
+    return;
+  }
+
+  console.log(`Found ${recommendations.length} repeated pattern(s):\n`);
+
+  for (const rec of recommendations) {
+    const badge = rec.confidence === "high" ? "[HIGH]" : "[MED] ";
+    console.log(`  ${badge} /${rec.suggestedName}`);
+    console.log(`         "${rec.cluster.representative.slice(0, 80)}${rec.cluster.representative.length > 80 ? "..." : ""}"`);
+    console.log(`         ${rec.cluster.sessionCount} sessions, ${rec.cluster.totalCount} times | PQS=${rec.cluster.avgPQS} PTQS=${rec.cluster.avgPTQS} | ${rec.cluster.category}`);
+    console.log();
+  }
+
+  if (generate) {
+    const { mkdir } = await import("node:fs/promises");
+    const { access } = await import("node:fs/promises");
+    const cmdDir = join(resolvedPath, ".claude", "commands");
+    await mkdir(cmdDir, { recursive: true });
+
+    let created = 0;
+    let skipped = 0;
+    for (const rec of recommendations) {
+      const filePath = join(cmdDir, `${rec.suggestedName}.md`);
+      try {
+        await access(filePath);
+        skipped++;
+        console.log(`  Skipped (exists): ${filePath}`);
+      } catch {
+        await writeFile(filePath, rec.templateBody, "utf-8");
+        created++;
+        console.log(`  Created: ${filePath}`);
+      }
+    }
+
+    console.log(`\n${created} command(s) created, ${skipped} skipped (already exist).`);
+  } else {
+    console.log("Use --generate to auto-create .claude/commands/*.md files.");
+  }
+}
+
+// ─── Hook support ───────────────────────────────────────────────────
+
+function readStdin(): Promise<string> {
+  return new Promise((resolve) => {
+    let data = "";
+    process.stdin.setEncoding("utf-8");
+    process.stdin.on("data", (chunk: string) => { data += chunk; });
+    process.stdin.on("end", () => resolve(data));
+    process.stdin.resume();
+  });
+}
+
+/**
+ * Tail-read a JSONL transcript file to extract context for the current prompt.
+ * Reads the last ~64KB to find the most recent user/assistant records.
+ */
+async function readTranscriptContext(transcriptPath: string): Promise<PTQSContext | undefined> {
+  try {
+    const TAIL_BYTES = 64 * 1024;
+    const fh = await open(transcriptPath, "r");
+    try {
+      const fileStat = await fh.stat();
+      const readStart = Math.max(0, fileStat.size - TAIL_BYTES);
+      const buf = Buffer.alloc(Math.min(TAIL_BYTES, fileStat.size));
+      await fh.read(buf, 0, buf.length, readStart);
+      const text = buf.toString("utf-8");
+
+      // Parse JSONL lines (skip partial first line if we started mid-file)
+      const lines = text.split("\n");
+      if (readStart > 0) lines.shift(); // partial line
+
+      const records: Array<{ type: string; message?: { role?: string; content?: unknown } }> = [];
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        try {
+          records.push(JSON.parse(trimmed));
+        } catch {
+          // skip malformed
+        }
+      }
+
+      // Count user turns and find previous user/assistant records
+      let userTurnCount = 0;
+      let lastUserPrompt: string | undefined;
+      let lastAssistantToolCount = 0;
+
+      for (const rec of records) {
+        if (rec.type === "user") {
+          userTurnCount++;
+          const msg = rec.message;
+          if (msg?.role === "user") {
+            if (typeof msg.content === "string") {
+              lastUserPrompt = msg.content;
+            } else if (Array.isArray(msg.content)) {
+              const textBlock = (msg.content as Array<{ type: string; text?: string }>).find(
+                (b) => b.type === "text"
+              );
+              if (textBlock?.text) lastUserPrompt = textBlock.text;
+            }
+          }
+        } else if (rec.type === "assistant") {
+          const content = rec.message?.content;
+          if (Array.isArray(content)) {
+            lastAssistantToolCount = (content as Array<{ type: string }>).filter(
+              (b) => b.type === "tool_use"
+            ).length;
+          }
+        }
+      }
+
+      // The current prompt is NOT in the transcript yet, so userTurnCount
+      // is the index of the current (incoming) prompt
+      const previousCategory = lastUserPrompt
+        ? classifyPrompt(lastUserPrompt)
+        : undefined;
+
+      return {
+        turnIndex: userTurnCount,
+        previousPrompt: lastUserPrompt,
+        previousCategory: previousCategory as PromptCategory | undefined,
+        previousToolCount: lastAssistantToolCount > 0 ? lastAssistantToolCount : undefined,
+        sessionTurnCount: userTurnCount,
+      };
+    } finally {
+      await fh.close();
+    }
+  } catch {
+    // Transcript not readable — return undefined (no context)
+    return undefined;
+  }
+}
+
+async function cmdHook() {
+  const threshold = parseInt(getFlag("threshold") ?? "30", 10);
+  const quiet = hasFlag("quiet");
+
+  const input = await readStdin();
+  let hookData: { prompt?: string; session_id?: string; transcript_path?: string };
+  try {
+    hookData = JSON.parse(input);
+  } catch {
+    // Invalid JSON — skip silently
+    process.exit(0);
+  }
+
+  const prompt = hookData.prompt ?? "";
+
+  // Skip empty prompts and slash commands
+  if (!prompt.trim() || prompt.startsWith("/")) {
+    process.exit(0);
+  }
+
+  // Build context from transcript if available
+  const context = hookData.transcript_path
+    ? await readTranscriptContext(hookData.transcript_path)
+    : undefined;
+
+  const ptqs = computePTQS(prompt, context);
+  const category = classifyPrompt(prompt);
+
+  if (ptqs.total >= threshold) {
+    // Pass: inject coaching context as systemMessage
+    if (!quiet) {
+      const issuesSummary = ptqs.issues.length > 0
+        ? ` | Issues: ${ptqs.issues.map((i) => `${i.type}(${i.severity})`).join(", ")}`
+        : "";
+      const turnInfo = context ? ` | Turn #${context.turnIndex}` : "";
+      const msg = `[Prompt Coach] PTQS ${ptqs.total}/100 (Spec:${ptqs.specificity} Clar:${ptqs.clarity} Scope:${ptqs.scope} Ctx:${ptqs.contextProvision}) | ${category}${turnInfo}${issuesSummary}`;
+      process.stdout.write(JSON.stringify({ systemMessage: msg }));
+    }
+    process.exit(0);
+  } else {
+    // Block: show improvement suggestions on stderr
+    const lines = [
+      `[PTQS ${ptqs.total}/100] 프롬프트 품질이 임계값(${threshold}) 미만입니다.`,
+    ];
+    if (ptqs.issues.length > 0) {
+      lines.push("개선 포인트:");
+      for (const issue of ptqs.issues) {
+        lines.push(`  - [${issue.severity}] ${issue.description}`);
+      }
+    }
+    lines.push("프롬프트를 보완한 후 다시 시도하세요.");
+    process.stderr.write(lines.join("\n"));
+    process.exit(2);
+  }
+}
+
+async function cmdInstallHook() {
+  const threshold = getFlag("threshold") ?? "30";
+  const uninstall = hasFlag("uninstall");
+  const settingsPath = join(homedir(), ".claude", "settings.json");
+
+  let settings: Record<string, unknown> = {};
+  try {
+    const raw = await readFile(settingsPath, "utf-8");
+    settings = JSON.parse(raw);
+  } catch {
+    // File doesn't exist or is invalid — start fresh
+  }
+
+  const hooks = (settings.hooks ?? {}) as Record<string, unknown>;
+  const hookCommand = `npx ccretro hook --threshold ${threshold}`;
+
+  if (uninstall) {
+    // Remove ccretro hook entries
+    const existing = hooks.UserPromptSubmit as Array<{ matcher: string; hooks: Array<{ command?: string }> }> | undefined;
+    if (existing) {
+      const filtered = existing.filter(
+        (entry) => !entry.hooks?.some((h) => h.command?.includes("ccretro hook"))
+      );
+      if (filtered.length > 0) {
+        hooks.UserPromptSubmit = filtered;
+      } else {
+        delete hooks.UserPromptSubmit;
+      }
+      settings.hooks = hooks;
+      await writeFile(settingsPath, JSON.stringify(settings, null, 2) + "\n", "utf-8");
+      console.log("Hook uninstalled from " + settingsPath);
+    } else {
+      console.log("No ccretro hook found in settings.");
+    }
+    return;
+  }
+
+  // Check if already installed
+  const existing = hooks.UserPromptSubmit as Array<{ matcher: string; hooks: Array<{ command?: string }> }> | undefined;
+  if (existing?.some((entry) => entry.hooks?.some((h) => h.command?.includes("ccretro hook")))) {
+    console.log("Hook already installed. Use --uninstall to remove first.");
+    return;
+  }
+
+  // Install
+  const hookEntry = {
+    matcher: "*",
+    hooks: [
+      {
+        type: "command",
+        command: hookCommand,
+      },
+    ],
+  };
+
+  if (!hooks.UserPromptSubmit) {
+    hooks.UserPromptSubmit = [hookEntry];
+  } else {
+    (hooks.UserPromptSubmit as unknown[]).push(hookEntry);
+  }
+
+  settings.hooks = hooks;
+  await writeFile(settingsPath, JSON.stringify(settings, null, 2) + "\n", "utf-8");
+  console.log(`Hook installed in ${settingsPath}`);
+  console.log(`  Command: ${hookCommand}`);
+  console.log(`  Threshold: PTQS < ${threshold} will block prompt submission`);
+}
+
+async function cmdCorrectionCauses() {
+  const sessionId = getFlag("session");
+  const detailFlag = getFlag("detail") as DetailLevel | null;
+  const detail: DetailLevel = detailFlag === "detailed" ? "detailed" : "summary";
+
+  if (!sessionId) {
+    console.error("Error: --session <id> is required");
+    process.exit(1);
+  }
+
+  const found = await findSessionFile(sessionId);
+  if (!found) {
+    console.error(`Session not found: ${sessionId}`);
+    process.exit(1);
+  }
+
+  const records = await readAllRecords(found.filePath);
+  const turns = buildTurns(records);
+
+  if (turns.length === 0) {
+    console.error("No turns found in session");
+    process.exit(1);
+  }
+
+  // Build correction chains
+  const signals = buildCorrectionSignals(turns);
+  const chainResult = buildCorrectionChains(turns, signals);
+
+  if (chainResult.chains.length === 0) {
+    if (isJson) {
+      console.log(JSON.stringify({
+        sessionId,
+        project: found.project.path,
+        chains: [],
+        contexts: [],
+        message: "No correction chains detected in this session",
+      }, null, 2));
+    } else {
+      console.log("No correction chains detected in this session.");
+    }
+    return;
+  }
+
+  // Build contexts for model consumption
+  const contexts = buildCorrectionContexts(chainResult.chains, turns, detail);
+
+  // Session info for the prompt
+  const timestamps = turns.map((t) => t.timestamp).sort((a, b) => a.getTime() - b.getTime());
+  const branch = turns.find((t) => t.cwd)?.cwd ?? null;
+  const model = turns.find((t) => t.model)?.model ?? null;
+
+  const systemPrompt = buildCorrectionCauseSystemPrompt();
+  const userPrompt = buildCorrectionCauseUserPrompt(contexts, {
+    project: found.project.path,
+    branch,
+    model,
+    totalTurns: turns.length,
+  });
+
+  if (isJson) {
+    console.log(JSON.stringify({
+      sessionId,
+      project: found.project.path,
+      detail,
+      chainSummary: {
+        totalChains: chainResult.chains.length,
+        avgReliability: chainResult.avgChainReliability,
+        sessionAnalysisUnit: chainResult.sessionAnalysisUnit,
+      },
+      chains: chainResult.chains.map((c) => ({
+        chainId: c.chainId,
+        originTurnIndex: c.originTurnIndex,
+        correctionTurnIndices: c.correctionTurnIndices,
+        resolutionTurnIndex: c.resolutionTurnIndex,
+        length: c.length,
+        resolved: c.resolved,
+        reliability: c.reliability,
+        analysisUnit: c.analysisUnit,
+      })),
+      contexts,
+      prompts: {
+        system: systemPrompt,
+        user: userPrompt,
+      },
+    }, null, 2));
+  } else {
+    console.log(`Session: ${sessionId}`);
+    console.log(`Project: ${found.project.path}`);
+    console.log(`Detail: ${detail}`);
+    console.log(`Chains: ${chainResult.chains.length} (avg reliability: ${chainResult.avgChainReliability.toFixed(2)})`);
+    console.log(`Analysis Unit: ${chainResult.sessionAnalysisUnit}`);
+    console.log();
+
+    for (const chain of chainResult.chains) {
+      const originPrompt = turns[chain.originTurnIndex]?.promptText.slice(0, 100) ?? "";
+      console.log(`Chain #${chain.chainId}: turn ${chain.originTurnIndex} → [${chain.correctionTurnIndices.join(",")}]${chain.resolutionTurnIndex !== null ? ` → ${chain.resolutionTurnIndex}` : ""}`);
+      console.log(`  Length: ${chain.length} | Reliability: ${chain.reliability.toFixed(2)} | Unit: ${chain.analysisUnit} | Resolved: ${chain.resolved}`);
+      console.log(`  Origin: "${originPrompt}${originPrompt.length >= 100 ? "..." : ""}"`);
+      for (const idx of chain.correctionTurnIndices) {
+        const corrPrompt = turns[idx]?.promptText.slice(0, 80) ?? "";
+        console.log(`  Correction [${idx}]: "${corrPrompt}${corrPrompt.length >= 80 ? "..." : ""}"`);
+      }
+      console.log();
+    }
+
+    console.log("─".repeat(60));
+    console.log("Use --json to get structured output with system/user prompts for model analysis.");
+  }
 }
 
 main().catch((err) => {

@@ -58,6 +58,11 @@ export interface Turn {
   cwd: string | null;
   /** Context tokens from the last API call (input + cache_creation + cache_read) */
   lastCallContextTokens: number;
+  // ── V3 correction chain fields (set by post-processing) ──
+  /** Correction chain ID this turn belongs to (null if not in a chain) */
+  chainId: number | null;
+  /** Role within the correction chain */
+  chainRole: "origin" | "correction" | "resolution" | null;
 }
 
 /**
@@ -271,6 +276,8 @@ function buildSingleTurn(
     hadCompaction,
     cwd,
     lastCallContextTokens,
+    chainId: null,
+    chainRole: null,
   };
 }
 
@@ -314,6 +321,50 @@ function detectCorrections(turns: Turn[]): void {
     if (isQuickFollowUp && hasCorrection) {
       current.wasFollowedByCorrection = true;
       current.corrections++;
+    }
+  }
+}
+
+export interface LLMCorrectionOverride {
+  turnIndex: number;
+  isCorrection: boolean;
+  correctionTarget: number | null;
+}
+
+/**
+ * Apply LLM-detected correction overrides to turns.
+ * LLM can detect implicit corrections that keyword matching misses.
+ */
+export function applyLLMCorrectionOverrides(
+  turns: Turn[],
+  overrides: LLMCorrectionOverride[]
+): void {
+  // Build a map of overrides by turn index
+  const overrideMap = new Map<number, LLMCorrectionOverride>();
+  for (const o of overrides) {
+    overrideMap.set(o.turnIndex, o);
+  }
+
+  // Reset correction flags first for turns that have LLM data
+  const turnMap = new Map<number, Turn>();
+  for (const turn of turns) {
+    turnMap.set(turn.index, turn);
+  }
+
+  for (const override of overrides) {
+    if (!override.isCorrection) continue;
+
+    // This turn IS a correction — mark the target as followed by correction
+    const targetIdx = override.correctionTarget;
+    if (targetIdx !== null) {
+      const targetTurn = turnMap.get(targetIdx);
+      if (targetTurn) {
+        // Only upgrade (don't downgrade) — if heuristic already caught it, keep it
+        if (!targetTurn.wasFollowedByCorrection) {
+          targetTurn.wasFollowedByCorrection = true;
+          targetTurn.corrections++;
+        }
+      }
     }
   }
 }

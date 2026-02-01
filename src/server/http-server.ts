@@ -188,7 +188,7 @@ export function startServer(options: ServerOptions): Promise<void> {
     });
 
     server.listen(options.port, options.host, () => {
-      console.log(`retro-claude dashboard: http://${options.host}:${options.port}`);
+      console.log(`ccretro dashboard: http://${options.host}:${options.port}`);
       resolve();
     });
   });

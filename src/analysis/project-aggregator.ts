@@ -24,6 +24,7 @@ export interface ProjectAggregation {
   topTools: Array<{ name: string; count: number }>;
   worstSessions: Array<{ id: string; wasteRate: number; avgPQS: number }>;
   bestSessions: Array<{ id: string; wasteRate: number; avgPQS: number }>;
+  avgIterationRatio: number;
   dailyBreakdown: DailyBreakdown[];
   crossSessionAnalytics: CrossSessionAnalysis | null;
 }
@@ -57,7 +58,8 @@ export async function aggregateProject(
       COALESCE(AVG(avg_pqs), 0) as avg_pqs,
       COALESCE(SUM(total_waste_tokens), 0) as total_waste,
       MIN(start_time) as first_start,
-      MAX(end_time) as last_end
+      MAX(end_time) as last_end,
+      COALESCE(AVG(iteration_ratio), 1.0) as avg_iteration_ratio
     FROM sessions ${whereClause}`,
     params
   );
@@ -186,6 +188,7 @@ export async function aggregateProject(
       totalTurns > 0
         ? Math.round((totalErrors / totalTurns) * 1000) / 1000
         : 0,
+    avgIterationRatio: Math.round((row[10] as number) * 1000) / 1000,
     topTools,
     worstSessions,
     bestSessions,

@@ -7,8 +7,22 @@ import type {
 } from "../parser/session-types.js";
 import type { Turn } from "./turn-builder.js";
 import { buildTurns } from "./turn-builder.js";
-import { detectWaste, type WasteReport } from "./waste-detector.js";
+import { detectWaste, type WasteReport, type AntiPattern } from "./waste-detector.js";
+import { segmentTasks, summarizeSegments, type TaskSegment, type TaskSegmentSummary } from "./task-segmenter.js";
+import { computeContextEfficiency, type ContextEfficiency } from "./context-efficiency.js";
+import { generateActionableFeedback, type ActionableFeedback } from "./actionable-feedback.js";
 import { estimateCost, getContextWindow } from "../utils/cost.js";
+import { classifyPrompt, normalizePQS, CATEGORY_BASELINES, type PromptCategory } from "./prompt-coach.js";
+import type { LLMTurnScore } from "../llm/turn-evaluator.js";
+import type { ScoreConfidence } from "../llm/composite-scorer.js";
+import {
+  buildCorrectionSignals,
+  buildCorrectionChains,
+  annotateTurnsWithChains,
+  type CorrectionChain,
+  type ChainDetectionResult,
+  type AnalysisUnit,
+} from "./correction-chain.js";
 
 export interface TurnAnalysis {
   index: number;
@@ -24,7 +38,7 @@ export interface TurnAnalysis {
   model: string | null;
   structuralPQS: {
     firstAttemptSuccess: number;
-    tokenEfficiency: number;
+    scopeEfficiency: number;
     errorAvoidance: number;
     completion: number;
     total: number;
@@ -41,6 +55,16 @@ export interface TurnAnalysis {
   // V3 context tracking
   contextTokens: number;
   contextRatio: number;
+  // V4 category-normalised PQS
+  category: PromptCategory;
+  normalizedPQS: number; // 100 = meeting category baseline
+  // V4 LLM scoring (optional — populated when --llm flag is used)
+  llmScores?: LLMTurnScore | null;
+  compositePQS?: number;
+  compositeConfidence?: ScoreConfidence;
+  // V5 correction chain
+  chainId: number | null;
+  chainRole: "origin" | "correction" | "resolution" | null;
 }
 
 export interface SessionAnalysis {
@@ -64,13 +88,35 @@ export interface SessionAnalysis {
   };
   turns: TurnAnalysis[];
   waste: WasteReport;
+  taskSegments: TaskSegment[];
+  taskSummary: TaskSegmentSummary;
+  correctionChains: CorrectionChain[];
+  chainSummary: {
+    totalChains: number;
+    avgChainLength: number;
+    avgReliability: number;
+    sessionAnalysisUnit: AnalysisUnit;
+    resolvedRate: number;
+  };
+  contextEfficiency: ContextEfficiency;
+  actionableFeedback: ActionableFeedback;
   summary: {
     totalTurns: number;
     avgPQS: number;
+    avgNormalizedPQS: number; // 100 = meeting category baselines on average
+    avgCompositePQS?: number;
     totalWasteTokens: number;
     wasteRate: number;
     topTools: Array<{ name: string; count: number }>;
     errorRate: number;
+    iterationRatio: number; // 0.0~1.0 — effective turns / total turns
+    categoryBreakdown: Array<{
+      category: PromptCategory;
+      count: number;
+      avgPQS: number;
+      avgNormalizedPQS: number;
+      baseline: number;
+    }>;
   };
 }
 
@@ -155,6 +201,30 @@ export function analyzeSession(
   // Waste detection
   const waste = detectWaste(turns, records);
 
+  // Correction chain detection
+  const correctionSignals = buildCorrectionSignals(turns);
+  const chainResult = buildCorrectionChains(turns, correctionSignals);
+  annotateTurnsWithChains(turns, chainResult.chains);
+
+  // Propagate chain info to turnAnalyses
+  for (const ta of turnAnalyses) {
+    const turn = turns[ta.index];
+    if (turn) {
+      ta.chainId = turn.chainId;
+      ta.chainRole = turn.chainRole;
+    }
+  }
+
+  // Task segmentation
+  const taskSegments = segmentTasks(turnAnalyses, waste, primaryModel);
+  const taskSummary = summarizeSegments(taskSegments);
+
+  // Context efficiency
+  const contextEfficiency = computeContextEfficiency(turnAnalyses, primaryModel);
+
+  // Actionable feedback will be computed after the full analysis is assembled
+  // (placeholder — set below after return object is built)
+
   // Tool frequency
   const toolCounts = new Map<string, number>();
   for (const turn of turns) {
@@ -184,7 +254,42 @@ export function analyzeSession(
         )
       : 0;
 
-  return {
+  // Average Normalized PQS
+  const avgNormalizedPQS =
+    turnAnalyses.length > 0
+      ? Math.round(
+          turnAnalyses.reduce((sum, t) => sum + t.normalizedPQS, 0) /
+            turnAnalyses.length
+        )
+      : 100;
+
+  // Category breakdown
+  const catMap = new Map<PromptCategory, { sum: number; normSum: number; count: number }>();
+  for (const t of turnAnalyses) {
+    const entry = catMap.get(t.category) ?? { sum: 0, normSum: 0, count: 0 };
+    entry.sum += t.structuralPQS.total;
+    entry.normSum += t.normalizedPQS;
+    entry.count++;
+    catMap.set(t.category, entry);
+  }
+  const categoryBreakdown = [...catMap.entries()]
+    .sort((a, b) => b[1].count - a[1].count)
+    .map(([category, v]) => ({
+      category,
+      count: v.count,
+      avgPQS: Math.round(v.sum / v.count),
+      avgNormalizedPQS: Math.round(v.normSum / v.count),
+      baseline: CATEGORY_BASELINES[category].expectedPQS,
+    }));
+
+  // Iteration ratio: effective turns / total turns
+  const correctionTurnCount = waste.corrections.length + waste.duplicatePrompts.length;
+  const effectiveTurns = Math.max(0, turns.length - correctionTurnCount);
+  const iterationRatio = turns.length > 0
+    ? Math.round((effectiveTurns / turns.length) * 1000) / 1000
+    : 1.0;
+
+  const result: SessionAnalysis = {
     session: {
       id: sessionId,
       project: projectPath,
@@ -207,15 +312,49 @@ export function analyzeSession(
     },
     turns: turnAnalyses,
     waste,
+    correctionChains: chainResult.chains,
+    chainSummary: {
+      totalChains: chainResult.chains.length,
+      avgChainLength:
+        chainResult.chains.length > 0
+          ? Math.round(
+              (chainResult.chains.reduce((s, c) => s + c.length, 0) /
+                chainResult.chains.length) *
+                10
+            ) / 10
+          : 0,
+      avgReliability: chainResult.avgChainReliability,
+      sessionAnalysisUnit: chainResult.sessionAnalysisUnit,
+      resolvedRate:
+        chainResult.chains.length > 0
+          ? Math.round(
+              (chainResult.chains.filter((c) => c.resolved).length /
+                chainResult.chains.length) *
+                1000
+            ) / 1000
+          : 0,
+    },
+    taskSegments,
+    taskSummary,
+    contextEfficiency,
+    actionableFeedback: { totalSavingsUsd: 0, totalTurnsSaved: 0, actions: [], verdict: "" },
     summary: {
       totalTurns: turns.length,
       avgPQS,
+      avgNormalizedPQS,
       totalWasteTokens: waste.totalWasteTokens,
       wasteRate: waste.wasteRate,
       topTools,
       errorRate: Math.round(errorRate * 1000) / 1000,
+      iterationRatio,
+      categoryBreakdown,
     },
   };
+
+  // Compute actionable feedback (needs full analysis object)
+  result.actionableFeedback = generateActionableFeedback(result);
+
+  return result;
 }
 
 function analyzeTurn(turn: Turn, allTurns: Turn[], sessionModel: string): TurnAnalysis {
@@ -227,6 +366,9 @@ function analyzeTurn(turn: Turn, allTurns: Turn[], sessionModel: string): TurnAn
   const contextRatio = contextWindow > 0
     ? Math.round((contextTokens / contextWindow) * 1000) / 1000
     : 0;
+
+  const category = classifyPrompt(turn.promptText);
+  const normalizedPQS = normalizePQS(pqs.total, category);
 
   return {
     index: turn.index,
@@ -251,64 +393,62 @@ function analyzeTurn(turn: Turn, allTurns: Turn[], sessionModel: string): TurnAn
     cwd: turn.cwd,
     contextTokens,
     contextRatio,
+    category,
+    normalizedPQS,
+    chainId: turn.chainId,
+    chainRole: turn.chainRole,
   };
 }
 
 function computeStructuralPQS(
   turn: Turn,
-  allTurns: Turn[]
+  _allTurns: Turn[]
 ): TurnAnalysis["structuralPQS"] {
-  // 1. First-attempt success (0-25)
+  // 1. First-attempt success (0-30) — strongest prompt-quality signal
   let firstAttemptSuccess: number;
   if (turn.corrections === 0 && !turn.wasFollowedByCorrection) {
-    firstAttemptSuccess = 25;
+    firstAttemptSuccess = 30;
   } else if (turn.corrections <= 1) {
-    firstAttemptSuccess = 15;
+    firstAttemptSuccess = 18;
   } else {
     firstAttemptSuccess = 0;
   }
 
-  // 2. Token efficiency (0-25) — compare to session average
-  const avgOutputTokens =
-    allTurns.length > 0
-      ? allTurns.reduce((s, t) => s + t.outputTokens, 0) / allTurns.length
-      : turn.outputTokens;
-
-  let tokenEfficiency: number;
-  if (avgOutputTokens === 0) {
-    tokenEfficiency = 15;
+  // 2. Scope efficiency (0-25) — tool success rate + conciseness
+  //    Replaces tokenEfficiency which was mostly model-driven noise.
+  //    Measures whether the prompt led to efficient tool usage.
+  let scopeEfficiency: number;
+  if (turn.toolCallCount === 0) {
+    scopeEfficiency = 15; // no tools needed — neutral
   } else {
-    const ratio = turn.outputTokens / avgOutputTokens;
-    if (ratio <= 0.5) tokenEfficiency = 25;
-    else if (ratio <= 1.0) tokenEfficiency = 20;
-    else if (ratio <= 1.5) tokenEfficiency = 15;
-    else if (ratio <= 2.0) tokenEfficiency = 10;
-    else tokenEfficiency = 0;
+    const successRate = (turn.toolCallCount - turn.toolErrors) / turn.toolCallCount;
+    const conciseness = turn.toolCallCount <= 3 ? 10 : turn.toolCallCount <= 6 ? 5 : 0;
+    scopeEfficiency = Math.min(25, Math.round(successRate * 15) + conciseness);
   }
 
-  // 3. Error avoidance (0-25)
+  // 3. Error avoidance (0-30) — specific file/path info reduces errors
   let errorAvoidance: number;
   if (turn.toolErrors === 0) {
-    errorAvoidance = 25;
+    errorAvoidance = 30;
   } else if (turn.toolErrors === 1) {
-    errorAvoidance = 15;
+    errorAvoidance = 18;
   } else {
     errorAvoidance = 0;
   }
 
-  // 4. Completion signal (0-25)
+  // 4. Completion signal (0-15) — mostly model-driven, reduced weight
   let completion: number;
   if (turn.stopReason === "end_turn" || turn.stopReason === "stop_sequence") {
-    completion = 25;
-  } else if (turn.stopReason === "tool_use" && turn.toolErrors === 0) {
     completion = 15;
-  } else if (turn.wasFollowedByCorrection) {
-    completion = 5;
-  } else {
+  } else if (turn.stopReason === "tool_use" && turn.toolErrors === 0) {
     completion = 10;
+  } else if (turn.wasFollowedByCorrection) {
+    completion = 3;
+  } else {
+    completion = 7;
   }
 
-  const total = firstAttemptSuccess + tokenEfficiency + errorAvoidance + completion;
+  const total = firstAttemptSuccess + scopeEfficiency + errorAvoidance + completion;
 
-  return { firstAttemptSuccess, tokenEfficiency, errorAvoidance, completion, total };
+  return { firstAttemptSuccess, scopeEfficiency, errorAvoidance, completion, total };
 }

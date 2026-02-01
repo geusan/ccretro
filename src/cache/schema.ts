@@ -1,6 +1,6 @@
 import type { Database } from "sql.js";
 
-const CURRENT_SCHEMA_VERSION = 7;
+const CURRENT_SCHEMA_VERSION = 11;
 
 /**
  * Initialize database schema. Creates tables if they don't exist.
@@ -12,6 +12,8 @@ export function initSchema(db: Database): void {
 
   if (currentVersion < CURRENT_SCHEMA_VERSION) {
     // Drop old tables and recreate with new schema
+    // Note: llm_evaluations, scoring_calibration, and plans survive migrations
+    db.run("DROP TABLE IF EXISTS correction_chains");
     db.run("DROP TABLE IF EXISTS tool_uses");
     db.run("DROP TABLE IF EXISTS turns");
     db.run("DROP TABLE IF EXISTS sessions");
@@ -57,6 +59,8 @@ function createTables(db: Database): void {
       error_rate REAL,
       analysis_json TEXT NOT NULL,
       session_pattern TEXT,
+      avg_composite_pqs REAL,
+      iteration_ratio REAL,
       FOREIGN KEY (session_id) REFERENCES session_files(session_id)
     )
   `);
@@ -75,7 +79,7 @@ function createTables(db: Database): void {
       corrections INTEGER,
       pqs_total INTEGER,
       pqs_first_attempt INTEGER,
-      pqs_token_efficiency INTEGER,
+      pqs_scope_efficiency INTEGER,
       pqs_error_avoidance INTEGER,
       pqs_completion INTEGER,
       tools_used TEXT,
@@ -100,6 +104,41 @@ function createTables(db: Database): void {
       ptqs_clarity INTEGER,
       ptqs_scope INTEGER,
       ptqs_context INTEGER,
+      -- V5 LLM scoring
+      llm_effectiveness INTEGER,
+      llm_context_sufficiency INTEGER,
+      llm_scope_appropriateness INTEGER,
+      llm_outcome_attribution INTEGER,
+      llm_is_correction INTEGER,
+      llm_correction_target INTEGER,
+      llm_category TEXT,
+      llm_suggestion TEXT,
+      llm_reasoning TEXT,
+      composite_pqs INTEGER,
+      composite_confidence TEXT,
+      -- V6 correction chain
+      chain_id INTEGER,
+      chain_role TEXT,
+      FOREIGN KEY (session_id) REFERENCES session_files(session_id)
+    )
+  `);
+
+  db.run(`
+    CREATE TABLE IF NOT EXISTS correction_chains (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      session_id TEXT NOT NULL,
+      chain_id INTEGER NOT NULL,
+      origin_turn_index INTEGER NOT NULL,
+      correction_turn_indices TEXT NOT NULL,
+      resolution_turn_index INTEGER,
+      chain_length INTEGER NOT NULL,
+      resolved INTEGER DEFAULT 0,
+      reliability REAL NOT NULL,
+      reliability_factors TEXT NOT NULL,
+      analysis_unit TEXT NOT NULL,
+      waste_tokens INTEGER,
+      total_tokens INTEGER,
+      UNIQUE(session_id, chain_id),
       FOREIGN KEY (session_id) REFERENCES session_files(session_id)
     )
   `);
@@ -169,9 +208,46 @@ function createTables(db: Database): void {
   db.run("CREATE INDEX IF NOT EXISTS idx_turns_session ON turns(session_id)");
   db.run("CREATE INDEX IF NOT EXISTS idx_tool_uses_session ON tool_uses(session_id)");
   db.run("CREATE INDEX IF NOT EXISTS idx_tool_uses_name ON tool_uses(tool_name)");
+  db.run("CREATE INDEX IF NOT EXISTS idx_correction_chains_session ON correction_chains(session_id)");
   db.run("CREATE INDEX IF NOT EXISTS idx_anomalies_project ON session_anomalies(project_path)");
   db.run("CREATE INDEX IF NOT EXISTS idx_weekly_project ON weekly_snapshots(project_path)");
   db.run("CREATE INDEX IF NOT EXISTS idx_weekly_week ON weekly_snapshots(week_start)");
+
+  // LLM evaluation tracking
+  db.run(`
+    CREATE TABLE IF NOT EXISTS llm_evaluations (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      session_id TEXT NOT NULL,
+      turn_index INTEGER NOT NULL,
+      model_used TEXT NOT NULL,
+      evaluated_at TEXT NOT NULL,
+      effectiveness INTEGER,
+      context_sufficiency INTEGER,
+      scope_appropriateness INTEGER,
+      outcome_attribution INTEGER,
+      is_correction INTEGER,
+      correction_target INTEGER,
+      category TEXT,
+      suggestion TEXT,
+      reasoning TEXT,
+      input_tokens INTEGER,
+      output_tokens INTEGER,
+      cost_usd REAL,
+      UNIQUE(session_id, turn_index)
+    )
+  `);
+
+  db.run(`
+    CREATE TABLE IF NOT EXISTS scoring_calibration (
+      project_path TEXT PRIMARY KEY,
+      computed_at TEXT NOT NULL,
+      sample_size INTEGER,
+      heuristic_llm_correlation REAL,
+      category_biases TEXT
+    )
+  `);
+
+  db.run("CREATE INDEX IF NOT EXISTS idx_llm_eval_session ON llm_evaluations(session_id)");
 
   // Plans table (independent of session data — survives session table drops)
   db.run(`

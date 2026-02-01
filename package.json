@@ -1,15 +1,26 @@
 {
-  "name": "retro-claude",
+  "name": "ccretro",
   "version": "0.1.0",
   "description": "Claude Code retrospective analysis tool — analyze prompt quality, waste, and usage patterns",
   "type": "module",
   "bin": {
-    "retro-claude": "dist/cli.js"
+    "ccretro": "dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./prompt-coach": {
+      "types": "./dist/analysis/prompt-coach.d.ts",
+      "import": "./dist/analysis/prompt-coach.js"
+    }
   },
   "scripts": {
     "build": "tsc",
     "dev": "tsc --watch",
-    "start": "node dist/cli.js"
+    "start": "node dist/cli.js",
+    "prepublishOnly": "tsc"
   },
   "files": [
     "dist",
@@ -20,8 +31,16 @@
     "retrospective",
     "analysis",
     "prompt-quality",
-    "ai-coding"
+    "ai-coding",
+    "pqs",
+    "ptqs",
+    "hook"
   ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/o10r/ccretro"
+  },
+  "author": "geusan",
   "license": "MIT",
   "engines": {
     "node": ">=18"
