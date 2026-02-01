@@ -38,7 +38,11 @@
   ],
   "repository": {
     "type": "git",
-    "url": "https://github.com/o10r/ccretro"
+    "url": "https://github.com/geusan/ccretro"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
   },
   "author": "geusan",
   "license": "MIT",
